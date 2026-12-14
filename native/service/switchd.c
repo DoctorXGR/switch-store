@@ -1,0 +1,2638 @@
+﻿// Switch Store console service (switchd) - runs as a PS5 payload started by
+// the console's elfldr (port 9021) or any payload loader. Everything is
+// fetched on the console: romslab catalogue + covers + post links, console-side
+// FileKeeper/Pixeldrain link resolution, direct HTTPS downloads and archive
+// extraction into EglantinePS5's roms/updates folders. No kernel patching (no
+// kstuff / browser memory capture) is needed, so the service is not tied to a
+// specific firmware.
+//
+// The native SDL app (PPSA99420) talks to this service over loopback:
+//   http://127.0.0.1:34279/api/...
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "svc.h"
+#include "vendor/cjson/cJSON.h"
+#include <ctype.h>
+#include "ca.h"
+#include <curl/curl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+
+#define SVC_VERSION "2.4.0"
+#define ROMSLAB "https://romslab.com"
+/* nswvault.com (1Fichier) was dropped in 2.4.0: 1Fichier's free downloads
+   are per-IP rate limited ("you must wait N minutes", 10-60+ min), which
+   cannot be bypassed automatically on the console. Its old catalogue ids
+   were 1000000 + postId and are purged when the catalogue is loaded. */
+#define LEGACY_NSWVAULT_BASE 1000000
+/* romslab only started publishing FileKeeper mirrors in the second half of
+   April 2026; older posts are DataNodes-only and cannot be resolved on the
+   console, so they are excluded without fetching every old post. */
+#define ROMSLAB_CUTOFF_DATE "2026-04-18"
+#define DETAIL_CACHE_V "4"
+#define UA_CHROME "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+/* ------------------------------------------------------------------ util */
+
+static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
+
+long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+void slog(const char* fmt, ...) {
+    char msg[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    pthread_mutex_lock(&g_log_lock);
+    FILE* f = fopen(LOG_FILE, "a");
+    if (f) {
+        time_t t = time(NULL);
+        struct tm* tm = localtime(&t);
+        if (tm) fprintf(f, "[%02d:%02d:%02d] ", tm->tm_hour, tm->tm_min, tm->tm_sec);
+        fprintf(f, "%s\n", msg);
+        fclose(f);
+    }
+    pthread_mutex_unlock(&g_log_lock);
+}
+
+void mkdir_p(const char* path) {
+    char tmp[512];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    for (char* p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            mkdir(tmp, 0777);
+            *p = '/';
+        }
+    }
+    mkdir(tmp, 0777);
+}
+
+int ends_ci(const char* s, const char* suf) {
+    if (!s || !suf) return 0;
+    size_t ls = strlen(s), lf = strlen(suf);
+    if (ls < lf) return 0;
+    return strcasecmp(s + ls - lf, suf) == 0;
+}
+
+int contains_ci(const char* hay, const char* needle) {
+    if (!hay || !needle) return 0;
+    size_t nl = strlen(needle);
+    if (!nl) return 1;
+    for (const char* p = hay; *p; p++)
+        if (!strncasecmp(p, needle, nl)) return 1;
+    return 0;
+}
+
+static int is_hex(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+static int hexv(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return 0;
+}
+
+void url_decode(const char* in, char* out, size_t cap) {
+    size_t n = 0;
+    for (const char* p = in ? in : ""; *p && n + 1 < cap; p++) {
+        if (*p == '%' && is_hex(p[1]) && is_hex(p[2])) {
+            out[n++] = (char)(hexv(p[1]) * 16 + hexv(p[2]));
+            p += 2;
+        } else {
+            out[n++] = *p;
+        }
+    }
+    out[n] = 0;
+}
+
+void url_encode(const char* in, char* out, size_t cap) {
+    size_t n = 0;
+    for (const unsigned char* p = (const unsigned char*)(in ? in : ""); *p && n + 4 < cap; p++) {
+        unsigned char c = *p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+            c == '.' || c == '~')
+            out[n++] = (char)c;
+        else
+            n += (size_t)snprintf(out + n, cap - n, "%%%02X", c);
+    }
+    out[n] = 0;
+}
+
+void safe_filename(const char* in, char* out, size_t cap) {
+    const char* base = in ? in : "";
+    const char* s1 = strrchr(base, '/');
+    if (s1) base = s1 + 1;
+    const char* s2 = strrchr(base, '\\');
+    if (s2) base = s2 + 1;
+    size_t n = 0;
+    for (const unsigned char* p = (const unsigned char*)base; *p && n + 1 < cap && n < 200; p++) {
+        unsigned char c = *p;
+        if (c < 32 || c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' ||
+            c == '?' || c == '*')
+            c = '_';
+        out[n++] = (char)c;
+    }
+    out[n] = 0;
+    while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '.')) out[--n] = 0;
+    if (!out[0]) snprintf(out, cap, "file.bin");
+}
+
+void json_escape(const char* in, char* out, size_t cap) {
+    size_t n = 0;
+    for (const unsigned char* p = (const unsigned char*)(in ? in : ""); *p && n + 8 < cap; p++) {
+        unsigned char c = *p;
+        if (c == '"' || c == '\\') {
+            out[n++] = '\\';
+            out[n++] = (char)c;
+        } else if (c == '\n') {
+            out[n++] = '\\';
+            out[n++] = 'n';
+        } else if (c == '\r') {
+            out[n++] = '\\';
+            out[n++] = 'r';
+        } else if (c == '\t') {
+            out[n++] = '\\';
+            out[n++] = 't';
+        } else if (c < 0x20) {
+            n += (size_t)snprintf(out + n, cap - n, "\\u%04x", c);
+        } else {
+            out[n++] = (char)c;
+        }
+    }
+    out[n] = 0;
+}
+
+/* ------------------------------------------------------------------ http client (libcurl) */
+
+typedef struct {
+    char* data;
+    size_t len;
+    size_t cap;
+    size_t max;
+} membuf_t;
+
+static size_t mem_write(char* d, size_t a, size_t b, void* u) {
+    membuf_t* m = (membuf_t*)u;
+    size_t n = a * b;
+    if (m->len + n + 1 > m->max) return 0;
+    if (m->len + n + 1 > m->cap) {
+        size_t nc = m->cap ? m->cap * 2 : 16384;
+        while (nc < m->len + n + 1) nc *= 2;
+        if (nc > m->max) nc = m->max;
+        char* nd = realloc(m->data, nc);
+        if (!nd) return 0;
+        m->data = nd;
+        m->cap = nc;
+    }
+    memcpy(m->data + m->len, d, n);
+    m->len += n;
+    m->data[m->len] = 0;
+    return n;
+}
+
+static void curl_common(CURL* c, int timeout) {
+    struct curl_blob blob = {(void*)orbit_ca_pem, orbit_ca_pem_len, CURL_BLOB_COPY};
+    curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &blob);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, UA_CHROME);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, (long)timeout);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
+}
+
+/* GET a URL into memory. Returns 0 on transport success (check *status). */
+static int curl_get_mem(const char* url, char** out, size_t* outlen, long* status, int timeout, size_t maxbytes) {
+    *out = NULL;
+    if (outlen) *outlen = 0;
+    if (status) *status = 0;
+    CURL* c = curl_easy_init();
+    if (!c) return -1;
+    membuf_t m;
+    memset(&m, 0, sizeof m);
+    m.max = maxbytes ? maxbytes : 32 * 1024 * 1024;
+    m.data = malloc(16384);
+    if (!m.data) { curl_easy_cleanup(c); return -1; }
+    m.cap = 16384;
+    m.data[0] = 0;
+    curl_common(c, timeout);
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
+    CURLcode rc = curl_easy_perform(c);
+    long st = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
+    curl_easy_cleanup(c);
+    if (status) *status = st;
+    if (rc != CURLE_OK) {
+        free(m.data);
+        return -1;
+    }
+    *out = m.data;
+    if (outlen) *outlen = m.len;
+    return 0;
+}
+
+/* Persistent fetch handle for the background verifier: one easy handle per
+   worker keeps DNS + TLS connections alive between requests, which makes a
+   big difference on the console's network stack. */
+typedef struct {
+    CURL* c;
+    membuf_t m;
+} vcurl_t;
+
+static vcurl_t* vcurl_new(void) {
+    vcurl_t* v = calloc(1, sizeof *v);
+    if (!v) return NULL;
+    v->c = curl_easy_init();
+    if (!v->c) { free(v); return NULL; }
+    struct curl_blob blob = {(void*)orbit_ca_pem, orbit_ca_pem_len, CURL_BLOB_COPY};
+    curl_easy_setopt(v->c, CURLOPT_CAINFO_BLOB, &blob);
+    curl_easy_setopt(v->c, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(v->c, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(v->c, CURLOPT_USERAGENT, UA_CHROME);
+    curl_easy_setopt(v->c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(v->c, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(v->c, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(v->c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(v->c, CURLOPT_MAXREDIRS, 5L);
+    v->m.max = 32 * 1024 * 1024;
+    v->m.data = malloc(32768);
+    if (!v->m.data) { curl_easy_cleanup(v->c); free(v); return NULL; }
+    v->m.cap = 32768;
+    v->m.data[0] = 0;
+    curl_easy_setopt(v->c, CURLOPT_WRITEFUNCTION, mem_write);
+    curl_easy_setopt(v->c, CURLOPT_WRITEDATA, &v->m);
+    return v;
+}
+
+static void vcurl_free(vcurl_t* v) {
+    if (!v) return;
+    if (v->c) curl_easy_cleanup(v->c);
+    free(v->m.data);
+    free(v);
+}
+
+/* Like curl_get_mem, but over the persistent handle (falls back when NULL). */
+static int vcurl_get(vcurl_t* v, const char* url, char** out, size_t* outlen, long* status, int timeout) {
+    if (!v) return curl_get_mem(url, out, outlen, status, timeout, 16 * 1024 * 1024);
+    *out = NULL;
+    if (outlen) *outlen = 0;
+    if (status) *status = 0;
+    v->m.len = 0;
+    v->m.data[0] = 0;
+    curl_easy_setopt(v->c, CURLOPT_URL, url);
+    curl_easy_setopt(v->c, CURLOPT_TIMEOUT, (long)timeout);
+    CURLcode rc = curl_easy_perform(v->c);
+    long st = 0;
+    curl_easy_getinfo(v->c, CURLINFO_RESPONSE_CODE, &st);
+    if (status) *status = st;
+    if (rc != CURLE_OK) return -1;
+    char* copy = malloc(v->m.len + 1);
+    if (!copy) return -1;
+    memcpy(copy, v->m.data, v->m.len + 1);
+    *out = copy;
+    if (outlen) *outlen = v->m.len;
+    return 0;
+}
+
+static const char* js(cJSON* o, const char* k) {
+    if (!o) return "";
+    cJSON* v = cJSON_GetObjectItemCaseSensitive(o, k);
+    return (v && cJSON_IsString(v) && v->valuestring) ? v->valuestring : "";
+}
+static int ji(cJSON* o, const char* k, int def) {
+    if (!o) return def;
+    cJSON* v = cJSON_GetObjectItemCaseSensitive(o, k);
+    return (v && cJSON_IsNumber(v)) ? v->valueint : def;
+}
+
+/* ------------------------------------------------------------------ catalogue */
+
+typedef struct {
+    int wp_id;
+    int media_id;
+    uint32_t catmask;
+    char slug[170];
+    char title[230];
+    char date[16];
+    char formats[24];
+    char cover[320];
+    int installed;
+    unsigned char check; /* 0 unknown, 1 downloadable on console, 2 excluded, 3 verifying */
+} game_t;
+
+#define CAT_COUNT 12
+static const struct { int id; const char* name; } g_cats[CAT_COUNT] = {
+    {5, "Action & Adventure"}, {12, "Education"}, {18, "Fighting"}, {6, "First-Person Action"},
+    {9, "Music & Fitness"}, {8, "Party"}, {4, "Puzzle & Strategy"}, {7, "RPG"},
+    {11, "Simulation"}, {10, "Sports & Racing"}, {27, "Switch 2"}, {21, "Switch Games"}
+};
+
+static game_t* g_games = NULL;
+static int g_ngames = 0, g_cap = 0;
+static pthread_mutex_t g_cat_lock = PTHREAD_MUTEX_INITIALIZER;
+static volatile int g_crawling = 0;
+static volatile int g_crawl_page = 0, g_crawl_pages = 0, g_crawl_total = 0;
+static char g_crawl_err[200] = {0};
+static double g_free_bytes = 0, g_total_bytes = 0;
+
+static void refresh_space(void) {
+    struct statvfs vfs;
+    if (statvfs(EGL_ROOT, &vfs) == 0) {
+        g_free_bytes = (double)vfs.f_bavail * (double)vfs.f_frsize;
+        g_total_bytes = (double)vfs.f_blocks * (double)vfs.f_frsize;
+    }
+}
+
+static int cat_bit(int id) {
+    for (int i = 0; i < CAT_COUNT; i++)
+        if (g_cats[i].id == id) return i;
+    return -1;
+}
+
+static void clean_title(const char* in, char* out, size_t cap) {
+    snprintf(out, cap, "%s", in ? in : "");
+    /* romslab titles sometimes use a UTF-8 non-breaking space before
+       "Switch NSP"; normalise it so the format suffix cleanup below works */
+    for (char* p = out; p[0] && p[1];) {
+        if ((unsigned char)p[0] == 0xC2 && (unsigned char)p[1] == 0xA0) {
+            p[0] = ' ';
+            memmove(p + 1, p + 2, strlen(p + 2) + 1);
+            p++;
+        } else {
+            p++;
+        }
+    }
+    for (;;) {
+        size_t n = strlen(out);
+        while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t')) out[--n] = 0;
+        if (ends_ci(out, "free download")) {
+            n = strlen(out);
+            if (n >= 13) out[n - 13] = 0;
+            continue;
+        }
+        const char* last = NULL;
+        const char* p = out;
+        while ((p = strcasestr(p, " switch ")) != NULL) { last = p; p++; }
+        if (last) {
+            char tmp[80];
+            snprintf(tmp, sizeof tmp, "%s", last + 8);
+            char* save = NULL;
+            int ok = 1, any = 0;
+            for (char* tok = strtok_r(tmp, " ,/+", &save); tok; tok = strtok_r(NULL, " ,/+", &save)) {
+                if (strcasecmp(tok, "nsp") && strcasecmp(tok, "xci") && strcasecmp(tok, "nsz") &&
+                    strcasecmp(tok, "nup") && strcasecmp(tok, "nro")) {
+                    ok = 0;
+                    break;
+                }
+                any = 1;
+            }
+            if (ok && any) {
+                ((char*)last)[0] = 0;
+                continue;
+            }
+        }
+        break;
+    }
+    size_t n = strlen(out);
+    while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t')) out[--n] = 0;
+}
+
+static void formats_of(const char* slug, const char* title, char* out, size_t cap) {
+    char low[600];
+    snprintf(low, sizeof low, "%s %s", slug ? slug : "", title ? title : "");
+    for (char* p = low; *p; p++) *p = (char)tolower((unsigned char)*p);
+    const char* fmts[] = {"nsp", "xci", "nsz", "nup"};
+    out[0] = 0;
+    for (int i = 0; i < 4; i++) {
+        if (strstr(low, fmts[i])) {
+            if (out[0]) strncat(out, " ", cap - strlen(out) - 1);
+            strncat(out, fmts[i], cap - strlen(out) - 1);
+            for (char* p = out; *p; p++) *p = (char)toupper((unsigned char)*p);
+            /* re-upper only our appended token: simple approach - uppercase whole existing is fine (already upper) */
+        }
+    }
+    if (!out[0]) snprintf(out, cap, "NSP");
+}
+
+static int is_switch_post(const char* slug, const char* title) {
+    if (!slug) return 0;
+    if (strcasestr(slug, "ps5") || strcasestr(slug, "ps4") || strcasestr(slug, "retro") || strcasestr(slug, "emulator"))
+        return 0;
+    if (strcasestr(slug, "pc-game") || strcasestr(slug, "pcgame") || strcasestr(slug, "pc-games")) return 0;
+    if (!strcasestr(slug, "switch")) return 0;
+    if (strcasestr(slug, "nsp") || strcasestr(slug, "xci") || strcasestr(slug, "nsz") || strcasestr(slug, "nup"))
+        return 1;
+    if (title && (contains_ci(title, "NSP") || contains_ci(title, "XCI") || contains_ci(title, "NSZ") ||
+                  contains_ci(title, "NUP")))
+        return 1;
+    return 0;
+}
+
+static game_t* find_game_locked(int wp_id) {
+    for (int i = 0; i < g_ngames; i++)
+        if (g_games[i].wp_id == wp_id) return &g_games[i];
+    return NULL;
+}
+
+static void sanitize_tsv(char* s) {
+    for (; *s; s++)
+        if (*s == '\t' || *s == '\n' || *s == '\r') *s = ' ';
+}
+
+static unsigned char initial_check(int wp_id, const char* date) {
+    (void)wp_id;
+    if (date && date[0] && strcmp(date, ROMSLAB_CUTOFF_DATE) < 0) return 2;
+    return 0;
+}
+
+static void save_catalog_locked(void) {
+    char tmp[512];
+    snprintf(tmp, sizeof tmp, CATALOG_FILE ".tmp");
+    FILE* f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "SS4\t%d\n", g_ngames);
+    for (int i = 0; i < g_ngames; i++) {
+        game_t* g = &g_games[i];
+        char title[230], slug[170], cover[320];
+        snprintf(title, sizeof title, "%s", g->title);
+        snprintf(slug, sizeof slug, "%s", g->slug);
+        snprintf(cover, sizeof cover, "%s", g->cover);
+        sanitize_tsv(title);
+        sanitize_tsv(slug);
+        sanitize_tsv(cover);
+        fprintf(f, "%d\t%d\t%u\t%s\t%s\t%s\t%s\t%s\t%d\n", g->wp_id, g->media_id, g->catmask, g->date, g->formats,
+                slug, title, cover, (int)g->check);
+    }
+    fclose(f);
+    rename(tmp, CATALOG_FILE);
+}
+
+static void load_catalog(void) {
+    FILE* f = fopen(CATALOG_FILE, "r");
+    if (!f) return;
+    char line[2048];
+    if (!fgets(line, sizeof line, f) ||
+        (strncmp(line, "SS2\t", 4) != 0 && strncmp(line, "SS3\t", 4) != 0 && strncmp(line, "SS4\t", 4) != 0)) {
+        fclose(f);
+        return;
+    }
+    int ss3 = strncmp(line, "SS2\t", 4) != 0;
+    int ss4 = strncmp(line, "SS4\t", 4) == 0;
+    int dropped = 0;
+    while (fgets(line, sizeof line, f)) {
+        char* nl = strpbrk(line, "\r\n");
+        if (nl) *nl = 0;
+        if (!line[0]) continue;
+        char* fields[9];
+        int nf = 0;
+        int want = ss3 ? 9 : 8;
+        char* p = line;
+        while (nf < want) {
+            fields[nf++] = p;
+            char* t = strchr(p, '\t');
+            if (!t) break;
+            *t = 0;
+            p = t + 1;
+        }
+        if (nf < 8) continue;
+        if (atoi(fields[0]) >= LEGACY_NSWVAULT_BASE) {
+            dropped++;
+            continue; /* removed 1Fichier / nswvault source */
+        }
+        if (g_ngames >= g_cap) {
+            int nc = g_cap ? g_cap * 2 : 1024;
+            game_t* ng = realloc(g_games, sizeof(game_t) * (size_t)nc);
+            if (!ng) break;
+            g_games = ng;
+            g_cap = nc;
+        }
+        game_t* g = &g_games[g_ngames];
+        memset(g, 0, sizeof *g);
+        g->wp_id = atoi(fields[0]);
+        g->media_id = atoi(fields[1]);
+        g->catmask = (uint32_t)strtoul(fields[2], NULL, 10);
+        snprintf(g->date, sizeof g->date, "%s", fields[3]);
+        snprintf(g->formats, sizeof g->formats, "%s", fields[4]);
+        snprintf(g->slug, sizeof g->slug, "%s", fields[5]);
+        clean_title(fields[6], g->title, sizeof g->title);
+        snprintf(g->cover, sizeof g->cover, "%s", fields[7]);
+        if (ss3 && nf >= 9) {
+            g->check = (unsigned char)atoi(fields[8]);
+            if (g->check > 3) g->check = 0;
+            if (g->check == 3) g->check = 0; /* interrupted verification */
+        } else {
+            g->check = initial_check(g->wp_id, g->date);
+        }
+        g_ngames++;
+    }
+    fclose(f);
+    slog("catalogue loaded: %d games%s%s", g_ngames, ss4 ? "" : " (migrated)", dropped ? " - dropped nswvault entries" : "");
+    if (dropped) slog("catalogue: purged %d removed nswvault/1Fichier entries", dropped);
+    if (!ss4 || dropped) save_catalog_locked();
+}
+
+/* Insert or update a game. Caller holds g_cat_lock. Returns 1 if new. */
+static int upsert_game_locked(int wp_id, int media_id, uint32_t catmask, const char* slug, const char* raw_title,
+                              const char* date, const char* cover) {
+    game_t* g = find_game_locked(wp_id);
+    int isnew = 0;
+    if (!g) {
+        if (g_ngames >= g_cap) {
+            int nc = g_cap ? g_cap * 2 : 1024;
+            game_t* ng = realloc(g_games, sizeof(game_t) * (size_t)nc);
+            if (!ng) return 0;
+            g_games = ng;
+            g_cap = nc;
+        }
+        g = &g_games[g_ngames++];
+        memset(g, 0, sizeof *g);
+        g->wp_id = wp_id;
+        isnew = 1;
+    }
+    g->media_id = media_id > 0 ? media_id : g->media_id;
+    g->catmask |= catmask;
+    if (slug && *slug) snprintf(g->slug, sizeof g->slug, "%s", slug);
+    char title[230];
+    clean_title(raw_title, title, sizeof title);
+    if (title[0]) snprintf(g->title, sizeof g->title, "%s", title);
+    if (date && *date) snprintf(g->date, sizeof g->date, "%.10s", date);
+    if (cover && *cover) snprintf(g->cover, sizeof g->cover, "%s", cover);
+    formats_of(g->slug, g->title, g->formats, sizeof g->formats);
+    if (isnew) g->check = initial_check(g->wp_id, g->date);
+    return isnew;
+}
+
+static int fetch_media_covers(const int* ids, int n, int* out_ids, char out_covers[][320]) {
+    if (n <= 0) return 0;
+    char list[4096];
+    size_t used = 0;
+    list[0] = 0;
+    for (int i = 0; i < n && used + 16 < sizeof list; i++)
+        used += (size_t)snprintf(list + used, sizeof list - used, "%s%d", i ? "," : "", ids[i]);
+    char url[4600];
+    snprintf(url, sizeof url,
+             ROMSLAB "/wp-json/wp/v2/media?include=%s&per_page=100&_fields=id,source_url,media_details", list);
+    char* body = NULL;
+    size_t len = 0;
+    long st = 0;
+    if (curl_get_mem(url, &body, &len, &st, 30, 16 * 1024 * 1024) != 0 || st != 200 || !body) {
+        free(body);
+        return 0;
+    }
+    cJSON* root = cJSON_ParseWithLength(body, len);
+    free(body);
+    if (!root || !cJSON_IsArray(root)) {
+        cJSON_Delete(root);
+        return 0;
+    }
+    int got = 0;
+    cJSON* it = NULL;
+    cJSON_ArrayForEach(it, root) {
+        int id = ji(it, "id", 0);
+        if (id <= 0) continue;
+        const char* src = js(it, "source_url");
+        cJSON* md = cJSON_GetObjectItemCaseSensitive(it, "media_details");
+        cJSON* sizes = md ? cJSON_GetObjectItemCaseSensitive(md, "sizes") : NULL;
+        const char* best = "";
+        if (sizes) {
+            const char* names[] = {"medium", "large", "thumbnail"};
+            for (int k = 0; k < 3; k++) {
+                cJSON* sz = cJSON_GetObjectItemCaseSensitive(sizes, names[k]);
+                const char* u = js(sz, "source_url");
+                if (u && *u) { best = u; break; }
+            }
+        }
+        if (!*best) best = src;
+        if (!*best) continue;
+        int slot = got < n ? got : -1;
+        if (slot >= 0) {
+            out_ids[slot] = id;
+            snprintf(out_covers[slot], 320, "%s", best);
+            got++;
+        }
+    }
+    cJSON_Delete(root);
+    return got;
+}
+
+typedef struct {
+    long total;
+    long pages;
+} wp_totals_t;
+
+static size_t wp_totals_header(char* data, size_t size, size_t n, void* ud) {
+    wp_totals_t* t = (wp_totals_t*)ud;
+    size_t len = size * n;
+    char line[256];
+    size_t take = len < sizeof line - 1 ? len : sizeof line - 1;
+    memcpy(line, data, take);
+    line[take] = 0;
+    char* colon = strchr(line, ':');
+    if (colon) {
+        *colon = 0;
+        if (!strcasecmp(line, "X-WP-Total")) t->total = atol(colon + 1);
+        else if (!strcasecmp(line, "X-WP-TotalPages")) t->pages = atol(colon + 1);
+    }
+    return len;
+}
+
+static void probe_wp_totals(wp_totals_t* t) {
+    t->total = 0;
+    t->pages = 0;
+    CURL* c = curl_easy_init();
+    if (!c) return;
+    membuf_t m;
+    memset(&m, 0, sizeof m);
+    m.max = 65536;
+    m.data = malloc(8192);
+    if (!m.data) { curl_easy_cleanup(c); return; }
+    m.cap = 8192;
+    curl_common(c, 30);
+    curl_easy_setopt(c, CURLOPT_URL, ROMSLAB "/wp-json/wp/v2/posts?per_page=1&_fields=id");
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, wp_totals_header);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, t);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
+    curl_easy_perform(c);
+    curl_easy_cleanup(c);
+    free(m.data);
+}
+
+/* Crawl thread */
+static void crawl_page(int page, int* pages_out, int* total_out, int* added_out, int quick) {
+    char url[600];
+    snprintf(url, sizeof url,
+             ROMSLAB "/wp-json/wp/v2/posts?per_page=100&page=%d&orderby=date&order=desc&_fields=id,slug,link,title,date,featured_media,categories",
+             page);
+    char* body = NULL;
+    size_t len = 0;
+    long st = 0;
+    *added_out = 0;
+    if (curl_get_mem(url, &body, &len, &st, 40, 32 * 1024 * 1024) != 0 || !body) {
+        snprintf(g_crawl_err, sizeof g_crawl_err, "network error page %d", page);
+        free(body);
+        return;
+    }
+    if (st == 400) { free(body); *pages_out = page - 1; return; }
+    if (st != 200) {
+        snprintf(g_crawl_err, sizeof g_crawl_err, "romslab HTTP %ld page %d", st, page);
+        free(body);
+        return;
+    }
+    cJSON* root = cJSON_ParseWithLength(body, len);
+    free(body);
+    if (!root || !cJSON_IsArray(root)) {
+        cJSON_Delete(root);
+        snprintf(g_crawl_err, sizeof g_crawl_err, "bad JSON page %d", page);
+        return;
+    }
+    typedef struct {
+        int wp_id, media_id;
+        uint32_t catmask;
+        char slug[170], raw_title[230], date[16];
+    } pend_t;
+    pend_t* pend = calloc(100, sizeof(pend_t));
+    int np = 0;
+    cJSON* it = NULL;
+    cJSON_ArrayForEach(it, root) {
+        int id = ji(it, "id", 0);
+        if (id <= 0 || np >= 100) continue;
+        const char* slug = js(it, "slug");
+        cJSON* tj = cJSON_GetObjectItemCaseSensitive(it, "title");
+        const char* raw = js(tj, "rendered");
+        if (!is_switch_post(slug, raw)) continue;
+        pend[np].wp_id = id;
+        pend[np].media_id = ji(it, "featured_media", 0);
+        snprintf(pend[np].slug, sizeof pend[np].slug, "%s", slug);
+        snprintf(pend[np].raw_title, sizeof pend[np].raw_title, "%s", raw);
+        snprintf(pend[np].date, sizeof pend[np].date, "%.10s", js(it, "date"));
+        uint32_t mask = 0;
+        cJSON* cats = cJSON_GetObjectItemCaseSensitive(it, "categories");
+        cJSON* cj = NULL;
+        cJSON_ArrayForEach(cj, cats) {
+            if (cJSON_IsNumber(cj)) {
+                int b = cat_bit(cj->valueint);
+                if (b >= 0) mask |= (1u << b);
+            }
+        }
+        pend[np].catmask = mask;
+        np++;
+    }
+    cJSON_Delete(root);
+    if (np == 0) {
+        free(pend);
+        return;
+    }
+    int* mids = calloc((size_t)np, sizeof(int));
+    int* oids = calloc((size_t)np, sizeof(int));
+    char (*covers)[320] = calloc((size_t)np, 320);
+    for (int i = 0; i < np; i++) mids[i] = pend[i].media_id;
+    int nc = 0;
+    if (np > 0) nc = fetch_media_covers(mids, np, oids, covers);
+    pthread_mutex_lock(&g_cat_lock);
+    /* quick refresh: if fewer than 25 new posts on this page we are caught up */
+    for (int i = 0; i < np; i++) {
+        const char* cov = "";
+        for (int k = 0; k < nc; k++)
+            if (oids[k] == pend[i].media_id) { cov = covers[k]; break; }
+        if (upsert_game_locked(pend[i].wp_id, pend[i].media_id, pend[i].catmask, pend[i].slug,
+                               pend[i].raw_title, pend[i].date, cov))
+            (*added_out)++;
+    }
+    pthread_mutex_unlock(&g_cat_lock);
+    free(pend);
+    free(mids);
+    free(oids);
+    free(covers);
+    (void)quick;
+}
+
+static void* crawl_thread(void* arg) {
+    (void)arg;
+    g_crawling = 1;
+    g_crawl_err[0] = 0;
+    int existing = 0;
+    pthread_mutex_lock(&g_cat_lock);
+    existing = g_ngames;
+    pthread_mutex_unlock(&g_cat_lock);
+    int quick = existing > 0;
+    slog("crawl start (%s, %d cached)", quick ? "refresh" : "full", existing);
+    int pages = 0, total = 0;
+    wp_totals_t wt;
+    probe_wp_totals(&wt);
+    total = (int)wt.total;
+    pages = total > 0 ? (int)((total + 99) / 100) : (quick ? 3 : 101);
+    if (pages <= 0) pages = quick ? 3 : 101;
+    g_crawl_pages = pages;
+    g_crawl_total = total;
+    int page = 1;
+    int max_pages = quick ? 12 : (pages + 2);
+    for (; page <= max_pages; page++) {
+        int added = 0;
+        int p = pages, t = total;
+        crawl_page(page, &p, &t, &added, quick);
+        if (p > 0 && p <= pages + 5) pages = p;
+        if (t > 0) total = t;
+        g_crawl_page = page;
+        g_crawl_pages = pages ? pages : page;
+        g_crawl_total = total;
+        pthread_mutex_lock(&g_cat_lock);
+        int count = g_ngames;
+        if (page % 5 == 0) save_catalog_locked();
+        pthread_mutex_unlock(&g_cat_lock);
+        slog("crawl page %d/%d: +%d (total %d, %d games)", page, pages, added, total, count);
+        if (g_crawl_err[0]) break;
+        if (page >= pages && !quick) break;
+        if (quick && added < 20) break;
+        if (!quick && added == 0 && page > 1 && page > pages) break;
+        usleep(120000);
+    }
+    pthread_mutex_lock(&g_cat_lock);
+    save_catalog_locked();
+    g_crawling = 0;
+    pthread_mutex_unlock(&g_cat_lock);
+    slog("crawl done: %d games", g_ngames);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ installed library */
+
+static int g_installed_ids[512];
+static int g_ninstalled = 0;
+static pthread_mutex_t g_lib_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void load_library(void) {
+    pthread_mutex_lock(&g_lib_lock);
+    g_ninstalled = 0;
+    FILE* f = fopen(LIB_FILE, "r");
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof line, f)) {
+            int id = atoi(line);
+            if (id > 0 && g_ninstalled < 512) g_installed_ids[g_ninstalled++] = id;
+        }
+        fclose(f);
+    }
+    pthread_mutex_unlock(&g_lib_lock);
+    pthread_mutex_lock(&g_cat_lock);
+    for (int i = 0; i < g_ngames; i++) {
+        g_games[i].installed = 0;
+        for (int k = 0; k < g_ninstalled; k++)
+            if (g_installed_ids[k] == g_games[i].wp_id) g_games[i].installed = 1;
+    }
+    pthread_mutex_unlock(&g_cat_lock);
+}
+
+static void add_library_entry(int wp_id, const char* title) {
+    pthread_mutex_lock(&g_lib_lock);
+    for (int i = 0; i < g_ninstalled; i++)
+        if (g_installed_ids[i] == wp_id) { pthread_mutex_unlock(&g_lib_lock); return; }
+    if (g_ninstalled < 512) g_installed_ids[g_ninstalled++] = wp_id;
+    FILE* f = fopen(LIB_FILE, "a");
+    if (f) {
+        char clean[200];
+        snprintf(clean, sizeof clean, "%s", title ? title : "");
+        sanitize_tsv(clean);
+        fprintf(f, "%d\t%s\n", wp_id, clean);
+        fclose(f);
+    }
+    pthread_mutex_unlock(&g_lib_lock);
+    pthread_mutex_lock(&g_cat_lock);
+    game_t* g = find_game_locked(wp_id);
+    if (g) g->installed = 1;
+    pthread_mutex_unlock(&g_cat_lock);
+}
+
+static int is_installed(int wp_id) {
+    pthread_mutex_lock(&g_lib_lock);
+    int yes = 0;
+    for (int i = 0; i < g_ninstalled; i++)
+        if (g_installed_ids[i] == wp_id) { yes = 1; break; }
+    pthread_mutex_unlock(&g_lib_lock);
+    return yes;
+}
+
+/* ------------------------------------------------------------------ covers */
+
+static int find_cover_url(int media_id, char* out, size_t cap) {
+    int found = 0;
+    pthread_mutex_lock(&g_cat_lock);
+    for (int i = 0; i < g_ngames; i++) {
+        if (g_games[i].media_id == media_id && g_games[i].cover[0]) {
+            snprintf(out, cap, "%s", g_games[i].cover);
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_cat_lock);
+    return found;
+}
+
+static int fetch_cover_to_cache(int media_id, char* err, size_t errcap) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/%d.img", COVERS_DIR, media_id);
+    struct stat st;
+    if (stat(path, &st) == 0 && st.st_size > 100) return 0;
+    char url[340] = {0};
+    if (!find_cover_url(media_id, url, sizeof url) || !url[0]) {
+        snprintf(err, errcap, "unknown cover %d", media_id);
+        return -1;
+    }
+    char* data = NULL;
+    size_t len = 0;
+    long status = 0;
+    if (curl_get_mem(url, &data, &len, &status, 25, 6 * 1024 * 1024) != 0 || status != 200 || !data || len < 100) {
+        snprintf(err, errcap, "cover fetch failed (HTTP %ld)", status);
+        free(data);
+        return -1;
+    }
+    char tmp[540];
+    snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid());
+    FILE* f = fopen(tmp, "wb");
+    if (!f) { free(data); snprintf(err, errcap, "cannot write cover cache"); return -1; }
+    fwrite(data, 1, len, f);
+    fclose(f);
+    free(data);
+    rename(tmp, path);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ romslab post options */
+
+static void html_unescape(const char* in, char* out, size_t cap) {
+    size_t n = 0;
+    for (const char* p = in; *p && n + 2 < cap;) {
+        if (*p == '&') {
+            if (!strncmp(p, "&amp;", 5)) { out[n++] = '&'; p += 5; continue; }
+            if (!strncmp(p, "&#038;", 6)) { out[n++] = '&'; p += 6; continue; }
+            if (!strncmp(p, "&#38;", 5)) { out[n++] = '&'; p += 5; continue; }
+            if (!strncmp(p, "&quot;", 6)) { out[n++] = '"'; p += 6; continue; }
+            if (!strncmp(p, "&#039;", 6)) { out[n++] = '\''; p += 6; continue; }
+            if (!strncmp(p, "&#8211;", 7)) { out[n++] = '-'; p += 7; continue; }
+            if (!strncmp(p, "&#8217;", 7)) { out[n++] = '\''; p += 7; continue; }
+            if (!strncmp(p, "&nbsp;", 6)) { out[n++] = ' '; p += 6; continue; }
+            if (!strncmp(p, "&lt;", 4)) { out[n++] = '<'; p += 4; continue; }
+            if (!strncmp(p, "&gt;", 4)) { out[n++] = '>'; p += 4; continue; }
+        }
+        out[n++] = *p++;
+    }
+    out[n] = 0;
+}
+
+static const char* host_classify(const char* url, char* host, size_t hostcap) {
+    char low[1200];
+    snprintf(low, sizeof low, "%.1100s", url);
+    for (char* p = low; *p; p++) *p = (char)tolower((unsigned char)*p);
+    const char* h = strstr(low, "://");
+    h = h ? h + 3 : low;
+    size_t hn = 0;
+    while (h[hn] && h[hn] != '/' && h[hn] != '?' && hn + 1 < hostcap) hn++;
+    memcpy(host, h, hn);
+    host[hn] = 0;
+    char* at = strchr(host, '@');
+    if (at) memmove(host, at + 1, strlen(at) + 1);
+    char* colon = strchr(host, ':');
+    if (colon) *colon = 0;
+    if (strstr(low, "datanodes.to")) return "datanodes";
+    if (strstr(low, "filekeeper.net")) return "filekeeper";
+    if (strstr(low, "vikingfile.") || strstr(low, "vik1ngf1le.") || strstr(low, "vik1ngfile.")) return "vikingfile";
+    if (strstr(low, "akirabox.")) return "akirabox";
+    if (strstr(low, "gofile.io")) return "gofile";
+    if (strstr(low, "1fichier.com")) return "1fichier";
+    if (strstr(low, "pixeldrain.com")) return "pixeldrain";
+    if (strstr(low, "mediafire.com")) return "mediafire";
+    if (strstr(low, "mega.nz")) return "mega";
+    if (strstr(low, "terabox")) return "terabox";
+    if (strstr(low, "sharer.sh")) return "sharer";
+    if (strstr(low, "buzzheavier.com")) return "buzzheavier";
+    if (strstr(low, "fileditch.com")) return "fileditch";
+    if (strstr(low, "facebook.com") || strstr(low, "discord.gg") || strstr(low, "twitter.com") ||
+        strstr(low, "romslab.com") || strstr(low, "pinterest") || strstr(low, "whatsapp") || strstr(low, "telegram"))
+        return NULL;
+    const char* q = strchr(low, '?');
+    size_t plen = q ? (size_t)(q - low) : strlen(low);
+    const char* exts[] = {".rar", ".zip", ".7z", ".nsp", ".xci", ".nsz", ".nup"};
+    for (int i = 0; i < 7; i++) {
+        size_t l = strlen(exts[i]);
+        if (plen > l && !strncmp(low + plen - l, exts[i], l)) return "direct";
+    }
+    return NULL;
+}
+
+static void url_basename(const char* url, char* out, size_t cap) {
+    out[0] = 0;
+    const char* q = strchr(url, '?');
+    const char* e = q ? q : url + strlen(url);
+    const char* s = e;
+    while (s > url && s[-1] != '/') s--;
+    size_t n = (size_t)(e - s);
+    if (!n || n >= cap) return;
+    char tmp[512];
+    if (n >= sizeof tmp) n = sizeof tmp - 1;
+    memcpy(tmp, s, n);
+    tmp[n] = 0;
+    url_decode(tmp, out, cap);
+    if (!strchr(out, '.')) out[0] = 0; /* only a filename when it has an extension */
+}
+
+/* Hosts switchd can turn into a direct file URL entirely on the console
+   (plain HTTP, no browser, no captcha service). Everything else is dropped. */
+static int host_console_ok(const char* hc) {
+    /* 1Fichier is deliberately excluded: its free downloads enforce a
+       per-IP cooldown of tens of minutes that cannot be resolved on
+       the console. */
+    return hc && (!strcmp(hc, "filekeeper") || !strcmp(hc, "pixeldrain") || !strcmp(hc, "direct"));
+}
+
+static cJSON* parse_post_options(const char* html) {
+    cJSON* arr = cJSON_CreateArray();
+    char (*seen)[1200] = calloc(24, 1200);
+    int nseen = 0;
+    const char* p = html;
+    while ((p = strstr(p, "<a ")) != NULL && nseen < 24) {
+        const char* end = strchr(p, '>');
+        if (!end) break;
+        const char* href = strstr(p, "href=");
+        if (!href || href > end) { p = end; continue; }
+        href += 5;
+        char quote = *href;
+        if (quote != '"' && quote != '\'') { p = end; continue; }
+        href++;
+        const char* he = strchr(href, quote);
+        if (!he || he > end + 4000) { p = end; continue; }
+        char rawurl[1100];
+        size_t ul = (size_t)(he - href);
+        if (ul >= sizeof rawurl || ul < 12) { p = end; continue; }
+        memcpy(rawurl, href, ul);
+        rawurl[ul] = 0;
+        char url[1100];
+        html_unescape(rawurl, url, sizeof url);
+        const char* label_s = end + 1;
+        const char* label_e = strstr(label_s, "</a>");
+        if (!label_e) label_e = label_s;
+        char label_raw[400];
+        size_t ll = (size_t)(label_e - label_s);
+        if (ll >= sizeof label_raw) ll = sizeof label_raw - 1;
+        /* strip tags inside the anchor text */
+        size_t ln = 0;
+        int intag = 0;
+        for (size_t i = 0; i < ll && ln + 1 < sizeof label_raw; i++) {
+            char c = label_s[i];
+            if (c == '<') intag = 1;
+            else if (c == '>') intag = 0;
+            else if (!intag) label_raw[ln++] = c;
+        }
+        label_raw[ln] = 0;
+        char label[400];
+        html_unescape(label_raw, label, sizeof label);
+        /* collapse spaces */
+        char clean[400];
+        size_t cn = 0, sp = 0;
+        for (char* lp = label; *lp && cn + 1 < sizeof clean; lp++) {
+            if (*lp == ' ' || *lp == '\t' || *lp == '\n' || *lp == '\r') {
+                if (!sp && cn) clean[cn++] = ' ';
+                sp = 1;
+            } else {
+                clean[cn++] = *lp;
+                sp = 0;
+            }
+        }
+        while (cn > 0 && clean[cn - 1] == ' ') cn--;
+        clean[cn] = 0;
+        char host[160];
+        const char* hc = host_classify(url, host, sizeof host);
+        p = end + 1;
+        if (!hc || !host_console_ok(hc)) continue;
+        int dup = 0;
+        for (int i = 0; i < nseen; i++)
+            if (!strcmp(seen[i], url)) { dup = 1; break; }
+        if (dup) continue;
+        snprintf(seen[nseen], sizeof seen[0], "%s", url);
+        nseen++;
+        char text[900];
+        snprintf(text, sizeof text, "%s %s", clean, url);
+        for (char* t = text; *t; t++) *t = (char)tolower((unsigned char)*t);
+        const char* kind = "game";
+        if (strstr(text, "dlc") || strstr(text, "add-on") || strstr(text, "addon")) kind = "dlc";
+        else if (strstr(text, "update") || strstr(text, "patch") || strstr(text, " v1.") || strstr(text, "v1.") ||
+                 strstr(text, " v2.") || strstr(text, "v2."))
+            kind = "update";
+        int mirror = strcasestr(clean, "mirror") || strcasestr(clean, "alternative") || strcasestr(clean, "part");
+        char fname[256];
+        url_basename(url, fname, sizeof fname);
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "url", url);
+        cJSON_AddStringToObject(o, "label", clean[0] ? clean : "Download");
+        cJSON_AddStringToObject(o, "host", hc);
+        cJSON_AddStringToObject(o, "hostName", host);
+        cJSON_AddStringToObject(o, "kind", kind);
+        cJSON_AddBoolToObject(o, "mirror", mirror);
+        cJSON_AddStringToObject(o, "filename", fname);
+        cJSON_AddItemToArray(arr, o);
+    }
+    free(seen);
+    return arr;
+}
+
+static int attr_in_tag(const char* tag, size_t taglen, const char* attr, char* out, size_t cap) {
+    out[0] = 0;
+    size_t al = strlen(attr);
+    for (size_t i = 0; i + al < taglen; i++) {
+        if (strncasecmp(tag + i, attr, al) != 0) continue;
+        if (i > 0 && !isspace((unsigned char)tag[i - 1])) continue;
+        size_t j = i + al;
+        while (j < taglen && isspace((unsigned char)tag[j])) j++;
+        if (j >= taglen || tag[j] != '=') continue;
+        j++;
+        while (j < taglen && isspace((unsigned char)tag[j])) j++;
+        if (j >= taglen || (tag[j] != '"' && tag[j] != '\'')) continue;
+        char q = tag[j++];
+        size_t st = j;
+        size_t e = st;
+        while (e < taglen && tag[e] != q) e++;
+        if (e >= taglen) break;
+        size_t n = e - st;
+        if (n >= cap) n = cap - 1;
+        memcpy(out, tag + st, n);
+        out[n] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* Visible text of a small HTML fragment (tags stripped, ends trimmed). */
+static void text_of_range(const char* s, size_t n, char* out, size_t cap) {
+    size_t o = 0;
+    int intag = 0;
+    for (size_t i = 0; i < n && o + 1 < cap; i++) {
+        char c = s[i];
+        if (c == '<') intag = 1;
+        else if (c == '>') intag = 0;
+        else if (!intag) out[o++] = c;
+    }
+    out[o] = 0;
+    size_t a = 0;
+    while (out[a] == ' ' || out[a] == '\t' || out[a] == '\n' || out[a] == '\r') a++;
+    if (a) memmove(out, out + a, strlen(out + a) + 1);
+    size_t l = strlen(out);
+    while (l > 0 && (out[l - 1] == ' ' || out[l - 1] == '\t' || out[l - 1] == '\n' || out[l - 1] == '\r' ||
+                     out[l - 1] == ':'))
+        out[--l] = 0;
+}
+
+/* Read the cached detail JSON if it was produced by the current (filtered)
+   parser; older caches that still list unusable hosts are ignored. */
+static char* read_detail_cache(const char* cache_path) {
+    struct stat st;
+    if (stat(cache_path, &st) != 0 || st.st_size <= 20 || st.st_size > 4 * 1024 * 1024) return NULL;
+    FILE* f = fopen(cache_path, "rb");
+    if (!f) return NULL;
+    char* cached = malloc((size_t)st.st_size + 1);
+    if (!cached) { fclose(f); return NULL; }
+    size_t clen = fread(cached, 1, (size_t)st.st_size, f);
+    fclose(f);
+    cached[clen] = 0;
+    if (!strstr(cached, "\"cacheV\":" DETAIL_CACHE_V)) {
+        free(cached);
+        return NULL;
+    }
+    return cached;
+}
+
+static void write_detail_cache(const char* cache_path, const char* out) {
+    FILE* f = fopen(cache_path, "wb");
+    if (f) {
+        fwrite(out, 1, strlen(out), f);
+        fclose(f);
+    }
+}
+
+/* ---- romslab post detail ---- */
+static char* build_romslab_detail_json(int wp_id, int refresh, int* status_out, vcurl_t* vc) {
+    char meta_title[230] = {0}, meta_slug[170] = {0}, meta_date[16] = {0}, meta_fmt[24] = {0}, meta_cover[320] = {0};
+    int media_id = 0;
+    {
+        pthread_mutex_lock(&g_cat_lock);
+        game_t* g = find_game_locked(wp_id);
+        if (g) {
+            snprintf(meta_title, sizeof meta_title, "%s", g->title);
+            snprintf(meta_slug, sizeof meta_slug, "%s", g->slug);
+            snprintf(meta_date, sizeof meta_date, "%s", g->date);
+            snprintf(meta_fmt, sizeof meta_fmt, "%s", g->formats);
+            snprintf(meta_cover, sizeof meta_cover, "%s", g->cover);
+            media_id = g->media_id;
+        }
+        pthread_mutex_unlock(&g_cat_lock);
+    }
+    if (!media_id) { *status_out = 404; return NULL; }
+    char cache_path[512];
+    snprintf(cache_path, sizeof cache_path, POSTS_DIR "/%d.json", wp_id);
+    if (!refresh) {
+        char* cached = read_detail_cache(cache_path);
+        if (cached) { *status_out = 200; return cached; }
+    }
+    char post_url[400];
+    snprintf(post_url, sizeof post_url, ROMSLAB "/%s/", meta_slug);
+    char* html = NULL;
+    size_t hlen = 0;
+    long hstatus = 0;
+    if (vcurl_get(vc, post_url, &html, &hlen, &hstatus, 30) != 0 || hstatus != 200 || !html) {
+        slog("detail: post fetch failed for %d (%ld)", wp_id, hstatus);
+        free(html);
+        *status_out = 502;
+        return NULL;
+    }
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "id", wp_id);
+    cJSON_AddNumberToObject(root, "media", media_id);
+    cJSON_AddStringToObject(root, "title", meta_title);
+    cJSON_AddStringToObject(root, "slug", meta_slug);
+    cJSON_AddStringToObject(root, "date", meta_date);
+    cJSON_AddStringToObject(root, "formats", meta_fmt);
+    cJSON_AddStringToObject(root, "cover", meta_cover);
+    cJSON_AddBoolToObject(root, "installed", is_installed(wp_id));
+    cJSON_AddNumberToObject(root, "cacheV", atoi(DETAIL_CACHE_V));
+    cJSON* opts = parse_post_options(html);
+    cJSON_AddItemToObject(root, "options", opts);
+    free(html);
+    char* out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (out) write_detail_cache(cache_path, out);
+    *status_out = 200;
+    return out;
+}
+
+static char* build_game_detail_ex(int wp_id, int refresh, int* status_out, vcurl_t* vc) {
+    return build_romslab_detail_json(wp_id, refresh, status_out, vc);
+}
+
+static char* build_game_detail_json(int wp_id, int refresh, int* status_out) {
+    return build_game_detail_ex(wp_id, refresh, status_out, NULL);
+}
+
+/* Fetch a game's page, parse the options and refresh its cache. Returns 0 on
+   success and stores the number of console-resolvable options. */
+static int refresh_detail_cache(int wp_id, int* nopts_out, vcurl_t* vc) {
+    int status = 0;
+    char* json = build_game_detail_ex(wp_id, 1, &status, vc);
+    if (!json) return -1;
+    int n = 0;
+    cJSON* root = cJSON_Parse(json);
+    if (root) {
+        cJSON* o = cJSON_GetObjectItemCaseSensitive(root, "options");
+        if (o && cJSON_IsArray(o)) n = cJSON_GetArraySize(o);
+        cJSON_Delete(root);
+    }
+    free(json);
+    if (nopts_out) *nopts_out = n;
+    return status == 200 ? 0 : -1;
+}
+
+/* ------------------------------------------------------------------ console link verifier
+ * Every catalogue entry is checked once on the console: its page is fetched,
+ * the console-resolvable links are parsed (and cached) and the game is only
+ * shown when at least one link can actually be downloaded automatically.
+ * Results persist in catalog.tsv, so this is a one-time pass per game. */
+
+static volatile int g_verify_stop = 0;
+static int g_verify_steps = 0;
+
+static void* verify_thread_fn(void* arg) {
+    (void)arg;
+    vcurl_t* vc = vcurl_new();
+    for (;;) {
+        if (g_verify_stop) break;
+        int wp_id = 0;
+        pthread_mutex_lock(&g_cat_lock);
+        int best = -1;
+        for (int i = 0; i < g_ngames; i++) {
+            if (g_games[i].check != 0) continue;
+            if (best < 0 || (g_games[i].date[0] && strcmp(g_games[i].date, g_games[best].date) > 0)) best = i;
+        }
+        if (best >= 0) {
+            g_games[best].check = 3; /* in progress */
+            wp_id = g_games[best].wp_id;
+        }
+        pthread_mutex_unlock(&g_cat_lock);
+        if (!wp_id) {
+            usleep(700000);
+            continue;
+        }
+        int nopts = 0;
+        int rc = refresh_detail_cache(wp_id, &nopts, vc);
+        pthread_mutex_lock(&g_cat_lock);
+        game_t* g = find_game_locked(wp_id);
+        if (g) {
+            if (rc == 0) g->check = nopts > 0 ? 1 : 2;
+            else g->check = 0; /* network error: retry later */
+        }
+        g_verify_steps++;
+        if (g_verify_steps % 20 == 0) save_catalog_locked();
+        pthread_mutex_unlock(&g_cat_lock);
+        if (rc != 0) usleep(1500000);
+        else usleep(120000);
+    }
+    vcurl_free(vc);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ jobs */
+
+enum { JS_NONE = 0, JS_BROWSER = 1, JS_DOWNLOADING = 3, JS_EXTRACTING = 4, JS_DONE = 5, JS_FAILED = 6, JS_CANCELLED = 7 };
+
+typedef struct {
+    int used;
+    int id;
+    int wp_id;
+    char title[200];
+    char option_url[1200];
+    char host[40];
+    char kind[12];
+    char browser_url[1200];
+    char direct_url[2048];
+    char expected_filename[260];
+    volatile int state;
+    volatile int dialog_opened;
+    volatile long long got;
+    volatile long long total;
+    volatile int cancel;
+    char message[256];
+    char error[256];
+    char saved_name[260];
+    long long started_ms;
+    pthread_t thread;
+    int thread_started;
+} job_t;
+
+#define MAX_JOBS 12
+static job_t g_jobs[MAX_JOBS];
+static pthread_mutex_t g_jobs_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_job_seq = 0;
+
+static job_t* job_by_id_locked(int id) {
+    for (int i = 0; i < MAX_JOBS; i++)
+        if (g_jobs[i].used && g_jobs[i].id == id) return &g_jobs[i];
+    return NULL;
+}
+
+static void job_set_message(job_t* j, const char* msg) {
+    pthread_mutex_lock(&g_jobs_lock);
+    snprintf(j->message, sizeof j->message, "%s", msg);
+    pthread_mutex_unlock(&g_jobs_lock);
+}
+
+static void job_fail(job_t* j, const char* err) {
+    pthread_mutex_lock(&g_jobs_lock);
+    snprintf(j->error, sizeof j->error, "%s", err ? err : "failed");
+    j->state = j->cancel ? JS_CANCELLED : JS_FAILED;
+    snprintf(j->message, sizeof j->message, "%s", j->cancel ? "Cancelled" : "Failed");
+    pthread_mutex_unlock(&g_jobs_lock);
+    slog("job %d: failed: %s", j->id, err ? err : "");
+}
+
+/* Ask the PC link resolver (switch-store server on the LAN) to pass
+ * datanodes' Turnstile check and return the signed direct URL. */
+static int resolver_cancel_cb(void* ud, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
+    (void)a; (void)b; (void)c; (void)d;
+    volatile int* cancel = (volatile int*)ud;
+    return (cancel && *cancel) ? 1 : 0;
+}
+
+/* ---- FileKeeper automatic resolution (console-only, no browser) ----
+ * Every romslab post publishes a FileKeeper mirror. FileKeeper's free flow is
+ * plain HTTP with no bot check, so switchd can do it end to end:
+ *   1. GET the share URL -> 302 to /download (file_code cookie) -> page with
+ *      <div id="download-countdown" data-code data-referer data-rand
+ *           data-method data-countdown data-has-captcha ...>
+ *   2. wait out the countdown
+ *   3. POST /download op=download2&id=..&rand=..&referer=..&method_free=..&down_direct=1
+ *      -> 302 to https://fsN.filekeeper.net:8443/d/<token>/<name>
+ * Then the normal single download runs against the signed direct URL. */
+
+typedef struct {
+    char location[2048];
+} fk_hdr_t;
+
+static size_t fk_header_cb(char* data, size_t size, size_t n, void* ud) {
+    fk_hdr_t* h = (fk_hdr_t*)ud;
+    size_t len = size * n;
+    if (len > 10 && !strncasecmp(data, "location:", 9)) {
+        size_t s = 9;
+        while (s < len && (data[s] == ' ' || data[s] == '\t')) s++;
+        size_t e = len;
+        while (e > s && (data[e - 1] == '\r' || data[e - 1] == '\n' || data[e - 1] == ' ' || data[e - 1] == '\t')) e--;
+        size_t c = e - s;
+        if (c > 0 && c < sizeof h->location) {
+            memcpy(h->location, data + s, c);
+            h->location[c] = 0;
+        }
+    }
+    return len;
+}
+
+static int fk_extract_attr(const char* tag, const char* name, char* out, size_t cap) {
+    char key[64];
+    snprintf(key, sizeof key, "data-%s=", name);
+    out[0] = 0;
+    const char* p = strstr(tag, key);
+    if (!p) return 0;
+    p += strlen(key);
+    if (*p != '"' && *p != '\'') return 0;
+    char q = *p++;
+    const char* e = strchr(p, q);
+    if (!e) return 0;
+    size_t n = (size_t)(e - p);
+    if (n >= cap) n = cap - 1;
+    memcpy(out, p, n);
+    out[n] = 0;
+    return 1;
+}
+
+static int fk_find_url_in_body(const char* body, char* out, size_t cap) {
+    /* fallback when the server answers 200 with a link instead of a 302 */
+    const char* p = body;
+    while ((p = strstr(p, "http")) != NULL) {
+        if (!strncmp(p, "https://", 8) || !strncmp(p, "http://", 7)) {
+            size_t n = 0;
+            while (p[n] && p[n] != '"' && p[n] != '\'' && p[n] != '<' && p[n] != '>' && p[n] != ' ' &&
+                   p[n] != '\r' && p[n] != '\n' && p[n] != '\\' && n + 1 < cap)
+                n++;
+            if (n > 16 && contains_ci(p, "filekeeper.net")) {
+                memcpy(out, p, n);
+                out[n] = 0;
+                return 1;
+            }
+        }
+        p += 4;
+    }
+    return 0;
+}
+
+static int resolve_filekeeper(const char* share_url, volatile int* cancel, char* out_url, size_t outcap,
+                              char* err, size_t errcap) {
+    out_url[0] = 0;
+    int ret = -1;
+    CURL* c = curl_easy_init();
+    if (!c) { snprintf(err, errcap, "curl init failed"); return -1; }
+    struct curl_slist* hdr = NULL;
+    membuf_t m;
+    memset(&m, 0, sizeof m);
+    m.max = 4 * 1024 * 1024;
+    m.data = malloc(16384);
+    char* enc = NULL;
+    char* body = NULL;
+    char* eff = NULL;
+    char effective[1024] = {0};
+    char tag[3000] = {0};
+    char code[128] = {0}, referer[1024] = {0}, randv[128] = {0}, method[128] = {0};
+    char cdv[32] = {0}, capv[16] = {0};
+    fk_hdr_t hc;
+    memset(&hc, 0, sizeof hc);
+    if (!m.data) { snprintf(err, errcap, "out of memory"); goto done; }
+    m.cap = 16384;
+    m.data[0] = 0;
+
+    curl_common(c, 45);
+    curl_easy_setopt(c, CURLOPT_COOKIEFILE, ""); /* in-memory cookie jar */
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 6L);
+    hdr = curl_slist_append(hdr, "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+    hdr = curl_slist_append(hdr, "Accept-Language: en-US,en;q=0.9");
+    hdr = curl_slist_append(hdr, "Referer: https://romslab.com/");
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
+    curl_easy_setopt(c, CURLOPT_URL, share_url);
+    if (cancel) {
+        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, resolver_cancel_cb);
+        curl_easy_setopt(c, CURLOPT_XFERINFODATA, (void*)cancel);
+    }
+    CURLcode rc = curl_easy_perform(c);
+    long status = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &eff);
+    if (eff && *eff) snprintf(effective, sizeof effective, "%s", eff);
+    if (rc == CURLE_ABORTED_BY_CALLBACK && cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
+    if (rc != CURLE_OK) { snprintf(err, errcap, "filekeeper page: %s", curl_easy_strerror(rc)); goto done; }
+    if (status != 200 || !strstr(m.data, "download-countdown")) {
+        snprintf(err, errcap, "filekeeper page unexpected (HTTP %ld)", status);
+        goto done;
+    }
+
+    const char* idpos = strstr(m.data, "id=\"download-countdown\"");
+    if (!idpos) idpos = strstr(m.data, "id='download-countdown'");
+    if (!idpos) { snprintf(err, errcap, "filekeeper page missing countdown tag"); goto done; }
+    const char* ts = idpos;
+    while (ts > m.data && *ts != '<' && (size_t)(idpos - ts) < 4000) ts--;
+    const char* te = strchr(idpos, '>');
+    if (!te) { snprintf(err, errcap, "filekeeper page missing countdown tag"); goto done; }
+    {
+        size_t tn = (size_t)(te - ts + 1);
+        if (tn >= sizeof tag) tn = sizeof tag - 1;
+        memcpy(tag, ts, tn);
+        tag[tn] = 0;
+    }
+    fk_extract_attr(tag, "code", code, sizeof code);
+    fk_extract_attr(tag, "referer", referer, sizeof referer);
+    fk_extract_attr(tag, "rand", randv, sizeof randv);
+    fk_extract_attr(tag, "method", method, sizeof method);
+    fk_extract_attr(tag, "countdown", cdv, sizeof cdv);
+    fk_extract_attr(tag, "has-captcha", capv, sizeof capv);
+    if (!strcasecmp(capv, "true")) { snprintf(err, errcap, "filekeeper wants a captcha for this link"); goto done; }
+    if (!code[0]) { snprintf(err, errcap, "filekeeper page gave no file code"); goto done; }
+
+    int wait_s = cdv[0] ? atoi(cdv) : 5;
+    if (wait_s < 0) wait_s = 0;
+    if (wait_s > 30) wait_s = 30;
+    for (int i = 0; i <= wait_s; i++) {
+        if (cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
+        usleep(1000000);
+    }
+    if (cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
+
+    if (!effective[0]) snprintf(effective, sizeof effective, "https://filekeeper.net/download");
+    if (!method[0]) snprintf(method, sizeof method, "Free download");
+    enc = malloc(4096);
+    body = malloc(4096);
+    if (!enc || !body) { snprintf(err, errcap, "out of memory"); goto done; }
+    size_t bl = 0;
+    url_encode(code, enc, 4096);
+    bl += (size_t)snprintf(body + bl, 4096 - bl, "op=download2&id=%s", enc);
+    url_encode(randv, enc, 4096);
+    bl += (size_t)snprintf(body + bl, 4096 - bl, "&rand=%s", enc);
+    url_encode(referer[0] ? referer : share_url, enc, 4096);
+    bl += (size_t)snprintf(body + bl, 4096 - bl, "&referer=%s", enc);
+    url_encode(method, enc, 4096);
+    bl += (size_t)snprintf(body + bl, 4096 - bl, "&method_free=%s", enc);
+    bl += (size_t)snprintf(body + bl, 4096 - bl, "&down_direct=1");
+
+    curl_slist_free_all(hdr);
+    hdr = NULL;
+    hdr = curl_slist_append(hdr, "Content-Type: application/x-www-form-urlencoded");
+    hdr = curl_slist_append(hdr, "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+    hdr = curl_slist_append(hdr, "Origin: https://filekeeper.net");
+    {
+        char refh[1200];
+        snprintf(refh, sizeof refh, "Referer: %s", effective);
+        hdr = curl_slist_append(hdr, refh);
+    }
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+    curl_easy_setopt(c, CURLOPT_URL, effective);
+    curl_easy_setopt(c, CURLOPT_POST, 1L);
+    curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
+    curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)bl);
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, fk_header_cb);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, &hc);
+    m.len = 0;
+    m.data[0] = 0;
+    rc = curl_easy_perform(c);
+    status = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+    if (rc == CURLE_ABORTED_BY_CALLBACK && cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
+    if (rc != CURLE_OK) { snprintf(err, errcap, "filekeeper download step: %s", curl_easy_strerror(rc)); goto done; }
+    if ((status == 301 || status == 302 || status == 303 || status == 307) && hc.location[0] &&
+        (!strncasecmp(hc.location, "http://", 7) || !strncasecmp(hc.location, "https://", 8))) {
+        snprintf(out_url, outcap, "%s", hc.location);
+        ret = 0;
+    } else if (status == 200 && fk_find_url_in_body(m.data, out_url, outcap)) {
+        ret = 0;
+    } else {
+        snprintf(err, errcap, "filekeeper refused the download (HTTP %ld)", status);
+    }
+
+done:
+    free(enc);
+    free(body);
+    free(m.data);
+    if (hdr) curl_slist_free_all(hdr);
+    curl_easy_cleanup(c);
+    return ret;
+}
+
+/* ---- Pixeldrain: public API serves the file directly over HTTP ---- */
+static int resolve_pixeldrain(const char* share_url, volatile int* cancel, char* out_url, size_t outcap,
+                              char* err, size_t errcap) {
+    (void)cancel;
+    out_url[0] = 0;
+    const char* p = strcasestr(share_url, "pixeldrain.com");
+    if (!p) {
+        snprintf(err, errcap, "bad pixeldrain link");
+        return -1;
+    }
+    p += strlen("pixeldrain.com");
+    if (!strncmp(p, "/u/", 3)) p += 3;
+    else if (!strncmp(p, "/api/file/", 10)) p += 10;
+    else if (!strncmp(p, "/file/", 6)) p += 6;
+    else if (*p == '/') p++;
+    char id[64];
+    size_t n = 0;
+    while (p[n] && (isalnum((unsigned char)p[n]) || p[n] == '-' || p[n] == '_') && n + 1 < sizeof id) {
+        id[n] = p[n];
+        n++;
+    }
+    id[n] = 0;
+    if (n < 4) {
+        snprintf(err, errcap, "bad pixeldrain link");
+        return -1;
+    }
+    snprintf(out_url, outcap, "https://pixeldrain.com/api/file/%s?download", id);
+    return 0;
+}
+
+/* ---- download with libcurl ---- */
+
+typedef struct {
+    int fd;
+    job_t* job;
+    long long base;      /* bytes already in the part file */
+    long long written;
+    long long total;
+    int truncate_on_200;
+    int first_header_done;
+    int restarted;
+    char disposition[512];
+    long status;
+} dl_t;
+
+static size_t dl_header(char* data, size_t size, size_t n, void* ud) {
+    dl_t* d = (dl_t*)ud;
+    size_t len = size * n;
+    char line[1024];
+    size_t take = len < sizeof line - 1 ? len : sizeof line - 1;
+    memcpy(line, data, take);
+    line[take] = 0;
+    if (!strncmp(line, "HTTP/", 5)) {
+        char* sp = strchr(line, ' ');
+        d->status = sp ? atol(sp + 1) : 0;
+        d->first_header_done = 1;
+        if (d->status == 200 && d->base > 0 && !d->restarted) d->truncate_on_200 = 1;
+        return len;
+    }
+    char* colon = strchr(line, ':');
+    if (colon) {
+        *colon = 0;
+        char* val = colon + 1;
+        while (*val == ' ' || *val == '\t') val++;
+        char* end = val + strlen(val);
+        while (end > val && (end[-1] == '\r' || end[-1] == '\n' || end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+        if (!strcasecmp(line, "Content-Disposition")) snprintf(d->disposition, sizeof d->disposition, "%s", val);
+        else if (!strcasecmp(line, "Content-Range")) {
+            const char* slash = strrchr(val, '/');
+            if (slash && slash[1] && slash[1] != '*') {
+                long long t = atoll(slash + 1);
+                if (t > 0) { d->total = t; d->job->total = t; }
+            }
+        } else if (!strcasecmp(line, "Content-Length")) {
+            long long cl = atoll(val);
+            if (d->status == 200 && cl > 0 && d->total <= 0) { d->total = cl; d->job->total = cl; }
+        }
+    }
+    return len;
+}
+
+static size_t dl_write(char* data, size_t size, size_t n, void* ud) {
+    dl_t* d = (dl_t*)ud;
+    size_t len = size * n;
+    if (d->job->cancel) return 0;
+    if (d->truncate_on_200 && !d->restarted) {
+        lseek(d->fd, 0, SEEK_SET);
+        if (ftruncate(d->fd, 0) != 0) return 0;
+        d->restarted = 1;
+        d->base = 0;
+        d->written = 0;
+        d->job->got = 0;
+    }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(d->fd, data + off, len - off);
+        if (w <= 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        off += (size_t)w;
+    }
+    d->written += (long long)len;
+    d->job->got = d->base + d->written;
+    return len;
+}
+
+static int dl_progress_cb(void* ud, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
+    (void)dt; (void)dn; (void)ut; (void)un;
+    dl_t* d = (dl_t*)ud;
+    return d->job->cancel ? 1 : 0;
+}
+
+/* Downloads url into DL_DIR/<filename>; on success fills saved_name and returns 0. */
+static int download_to_file(job_t* j, const char* url, const char* fallback_name, long long known_total,
+                            char* out_name, size_t out_cap, char* err, size_t errcap) {
+    char part[600];
+    snprintf(part, sizeof part, DL_DIR "/job%d.part", j->id);
+    int attempt;
+    for (attempt = 0; attempt < 3; attempt++) {
+        if (j->cancel) { snprintf(err, errcap, "cancelled"); return -1; }
+        struct stat st;
+        long long have = (stat(part, &st) == 0) ? (long long)st.st_size : 0;
+        if (known_total > 0 && have == known_total) break;
+        if (have > 0 && known_total > 0 && have > known_total) { unlink(part); have = 0; }
+        int fd = open(part, have > 0 ? O_WRONLY | O_APPEND : O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd < 0) { snprintf(err, errcap, "cannot write download file"); return -1; }
+        dl_t d;
+        memset(&d, 0, sizeof d);
+        d.fd = fd;
+        d.job = j;
+        d.base = have;
+        d.total = known_total > 0 ? known_total : -1;
+        j->got = have;
+        if (j->total <= 0 && d.total > 0) j->total = d.total;
+        CURL* c = curl_easy_init();
+        if (!c) { close(fd); snprintf(err, errcap, "curl init failed"); return -1; }
+        curl_common(c, 0);
+        curl_easy_setopt(c, CURLOPT_TIMEOUT, 0L);
+        curl_easy_setopt(c, CURLOPT_URL, url);
+        curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, dl_header);
+        curl_easy_setopt(c, CURLOPT_HEADERDATA, &d);
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, dl_write);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, &d);
+        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, dl_progress_cb);
+        curl_easy_setopt(c, CURLOPT_XFERINFODATA, &d);
+        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+        curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 45L);
+        char hdr[1500];
+        struct curl_slist* headers = NULL;
+        snprintf(hdr, sizeof hdr, "Referer: %s", j->browser_url[0] ? j->browser_url : "https://romslab.com/");
+        headers = curl_slist_append(headers, hdr);
+        curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
+        if (have > 0) {
+            char rng[64];
+            snprintf(rng, sizeof rng, "%lld-", have);
+            curl_easy_setopt(c, CURLOPT_RANGE, rng);
+        }
+        cookies_apply_browser(c, url);
+        CURLcode rc = curl_easy_perform(c);
+        long status = d.status;
+        curl_slist_free_all(headers);
+        curl_easy_cleanup(c);
+        close(fd);
+        if (j->cancel) { unlink(part); snprintf(err, errcap, "cancelled"); return -1; }
+        if (rc == CURLE_OK && (status == 200 || status == 206 || status == 416)) {
+            long long size = 0;
+            if (stat(part, &st) == 0) size = (long long)st.st_size;
+            long long expect = d.total > 0 ? d.total : known_total;
+            if (d.status == 416 && expect > 0 && size >= expect) { /* already complete */ }
+            else if (expect > 0 && size != expect) {
+                snprintf(err, errcap, "size mismatch (%lld / %lld)", size, expect);
+                usleep(800000);
+                continue;
+            }
+            if (d.total > 0) j->total = d.total;
+            j->got = size ? size : j->got;
+            char name[260] = {0};
+            if (d.disposition[0]) {
+                const char* fn = strcasestr(d.disposition, "filename=");
+                if (fn) {
+                    fn += 9;
+                    if (*fn == '"') {
+                        fn++;
+                        const char* q = strchr(fn, '"');
+                        size_t n = q ? (size_t)(q - fn) : strlen(fn);
+                        if (n >= sizeof name) n = sizeof name - 1;
+                        memcpy(name, fn, n);
+                        name[n] = 0;
+                    } else {
+                        size_t n = strcspn(fn, "; ");
+                        if (n >= sizeof name) n = sizeof name - 1;
+                        memcpy(name, fn, n);
+                        name[n] = 0;
+                    }
+                }
+            }
+            if (!name[0]) url_basename(url, name, sizeof name);
+            if (!name[0]) snprintf(name, sizeof name, "%s", fallback_name && fallback_name[0] ? fallback_name : "download.rar");
+            char safe[260];
+            safe_filename(name, safe, sizeof safe);
+            snprintf(out_name, out_cap, "%s", safe);
+            char final_path[620];
+            snprintf(final_path, sizeof final_path, DL_DIR "/%s", safe);
+            if (rename(part, final_path) != 0) {
+                snprintf(err, errcap, "cannot move download into place (%d)", errno);
+                return -1;
+            }
+            return 0;
+        }
+        /* transient error: retry with resume */
+        slog("job %d: download attempt %d failed rc=%d (%s) status=%ld", j->id, attempt + 1, (int)rc,
+             curl_easy_strerror(rc), status);
+        snprintf(err, errcap, "download failed: %s (HTTP %ld)", curl_easy_strerror(rc), status);
+        usleep(1200000);
+    }
+    long long size = 0;
+    struct stat st;
+    if (stat(part, &st) == 0) size = (long long)st.st_size;
+    if (known_total > 0 && size == known_total) {
+        char safe[260];
+        safe_filename(fallback_name && fallback_name[0] ? fallback_name : "download.rar", safe, sizeof safe);
+        snprintf(out_name, out_cap, "%s", safe);
+        char final_path[620];
+        snprintf(final_path, sizeof final_path, DL_DIR "/%s", safe);
+        if (rename(part, final_path) != 0) {
+            snprintf(err, errcap, "cannot move download into place (%d)", errno);
+            return -1;
+        }
+        return 0;
+    }
+    return -1;
+}
+
+static int is_rom_file(const char* name) {
+    return ends_ci(name, ".nsp") || ends_ci(name, ".xci") || ends_ci(name, ".nsz") || ends_ci(name, ".nup");
+}
+
+static int is_archive_name(const char* name) {
+    size_t n = strlen(name);
+    if (ends_ci(name, ".rar") || ends_ci(name, ".zip") || ends_ci(name, ".7z") || ends_ci(name, ".part") ||
+        ends_ci(name, ".tmp"))
+        return 1;
+    if (n >= 4 && name[n - 4] == '.' && (name[n - 3] == 'r' || name[n - 3] == 'R') && isdigit((unsigned char)name[n - 2]) &&
+        isdigit((unsigned char)name[n - 1]))
+        return 1;
+    return 0;
+}
+
+/* Move a file across the same /data filesystem, with a copy fallback. */
+static int move_file(const char* from, const char* to) {
+    if (rename(from, to) == 0) return 0;
+    int in = open(from, O_RDONLY);
+    if (in < 0) return -1;
+    int out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (out < 0) { close(in); return -1; }
+    char* buf = malloc(256 * 1024);
+    if (!buf) { close(in); close(out); unlink(to); return -1; }
+    int rc = 0;
+    for (;;) {
+        ssize_t n = read(in, buf, 256 * 1024);
+        if (n < 0) { rc = -1; break; }
+        if (n == 0) break;
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out, buf + off, (size_t)(n - off));
+            if (w <= 0) { rc = -1; break; }
+            off += w;
+        }
+        if (rc != 0) break;
+    }
+    free(buf);
+    fsync(out);
+    close(in);
+    close(out);
+    if (rc != 0) { unlink(to); return -1; }
+    unlink(from);
+    return 0;
+}
+
+/* Remove the job's download artefacts: the archive/ROM copy we downloaded and
+ * any partial file. Only .nsp/.xci/.nsz/.nup files stay, and only in
+ * /data/eglantineps5/roms or /data/eglantineps5/updates. */
+static void cleanup_download_files(int job_id, const char* saved) {
+    char p[700];
+    if (saved && *saved) {
+        snprintf(p, sizeof p, DL_DIR "/%s", saved);
+        unlink(p);
+    }
+    snprintf(p, sizeof p, DL_DIR "/job%d.part", job_id);
+    unlink(p);
+}
+
+/* Startup sweep: nothing left in the work directory is needed after a restart. */
+static void sweep_download_dir(void) {
+    DIR* d = opendir(DL_DIR);
+    if (!d) return;
+    struct dirent* e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char p[700];
+        snprintf(p, sizeof p, DL_DIR "/%s", e->d_name);
+        struct stat st;
+        if (stat(p, &st) == 0 && S_ISREG(st.st_mode)) {
+            if (unlink(p) == 0) slog("startup cleanup: removed stale download %s", e->d_name);
+        }
+    }
+    closedir(d);
+}
+
+/* Startup sweep of Eglantine's folders: an archive must never stay there,
+ * only the unpacked .nsp/.xci/.nsz/.nup (plus whatever else the user put). */
+static void sweep_archive_files(const char* dir) {
+    DIR* d = opendir(dir);
+    if (!d) return;
+    struct dirent* e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        if (!is_archive_name(e->d_name)) continue;
+        char p[700];
+        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        struct stat st;
+        if (stat(p, &st) == 0 && S_ISREG(st.st_mode)) {
+            if (unlink(p) == 0) slog("startup cleanup: removed archive %s/%s", dir, e->d_name);
+        }
+    }
+    closedir(d);
+}
+
+static void* job_thread(void* arg) {
+    job_t* j = (job_t*)arg;
+    int job_id = j->id;
+    slog("job %d start: wp=%d kind=%s host=%s url=%.120s", job_id, j->wp_id, j->kind, j->host, j->option_url);
+
+    int direct = !strcmp(j->host, "direct") || ends_ci(j->option_url, ".rar") || ends_ci(j->option_url, ".zip") ||
+                 ends_ci(j->option_url, ".7z") || ends_ci(j->option_url, ".nsp") || ends_ci(j->option_url, ".xci") ||
+                 ends_ci(j->option_url, ".nsz") || ends_ci(j->option_url, ".nup");
+    int is_fk = !strcmp(j->host, "filekeeper") || contains_ci(j->option_url, "filekeeper.net");
+    int is_px = !strcmp(j->host, "pixeldrain") || contains_ci(j->option_url, "pixeldrain.com");
+
+    if (is_fk) {
+        pthread_mutex_lock(&g_jobs_lock);
+        j->state = JS_BROWSER; /* "Resolving link..." in the UI, no dialog opened */
+        j->browser_url[0] = 0;
+        snprintf(j->message, sizeof j->message, "Resolving the FileKeeper link automatically...");
+        pthread_mutex_unlock(&g_jobs_lock);
+        char direct_url[2048] = {0};
+        char rerr[300] = {0};
+        int rr = resolve_filekeeper(j->option_url, &j->cancel, direct_url, sizeof direct_url, rerr, sizeof rerr);
+        if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
+        if (rr != 0 || !direct_url[0]) {
+            job_fail(j, rerr[0] ? rerr : "could not resolve the FileKeeper link");
+            return NULL;
+        }
+        slog("job %d: filekeeper link resolved: %.140s", job_id, direct_url);
+        pthread_mutex_lock(&g_jobs_lock);
+        snprintf(j->direct_url, sizeof j->direct_url, "%s", direct_url);
+        j->state = JS_DOWNLOADING;
+        j->total = 0;
+        j->got = 0;
+        snprintf(j->message, sizeof j->message, "Downloading...");
+        j->dialog_opened = 0;
+        pthread_mutex_unlock(&g_jobs_lock);
+    } else if (is_px) {
+        pthread_mutex_lock(&g_jobs_lock);
+        j->state = JS_BROWSER;
+        j->browser_url[0] = 0;
+        snprintf(j->message, sizeof j->message, "Resolving the Pixeldrain link automatically...");
+        j->dialog_opened = 0;
+        pthread_mutex_unlock(&g_jobs_lock);
+        char direct_url[2048] = {0};
+        char rerr[300] = {0};
+        int rr = resolve_pixeldrain(j->option_url, &j->cancel, direct_url, sizeof direct_url, rerr, sizeof rerr);
+        if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
+        if (rr != 0 || !direct_url[0]) {
+            job_fail(j, rerr[0] ? rerr : "could not resolve the Pixeldrain link");
+            return NULL;
+        }
+        slog("job %d: pixeldrain link resolved: %.140s", job_id, direct_url);
+        pthread_mutex_lock(&g_jobs_lock);
+        snprintf(j->direct_url, sizeof j->direct_url, "%s", direct_url);
+        j->state = JS_DOWNLOADING;
+        j->total = 0;
+        j->got = 0;
+        snprintf(j->message, sizeof j->message, "Downloading...");
+        j->dialog_opened = 0;
+        pthread_mutex_unlock(&g_jobs_lock);
+    } else if (direct) {
+        pthread_mutex_lock(&g_jobs_lock);
+        snprintf(j->direct_url, sizeof j->direct_url, "%s", j->option_url);
+        j->state = JS_DOWNLOADING;
+        snprintf(j->message, sizeof j->message, "Downloading...");
+        j->total = 0;
+        j->got = 0;
+        pthread_mutex_unlock(&g_jobs_lock);
+    } else {
+        job_fail(j, "this link cannot be downloaded automatically on the console");
+        return NULL;
+    }
+
+    char saved[260] = {0}, err[300] = {0};
+    int rc = download_to_file(j, j->direct_url, j->expected_filename, j->total, saved, sizeof saved, err, sizeof err);
+    if (rc != 0) {
+        cleanup_download_files(job_id, NULL);
+        if (j->cancel) job_fail(j, "cancelled");
+        else job_fail(j, err[0] ? err : "download failed");
+        return NULL;
+    }
+    const char* dest_dir = (!strcmp(j->kind, "update") || !strcmp(j->kind, "dlc")) ? EGL_UPD : EGL_ROMS;
+    char archive_path[700];
+    snprintf(archive_path, sizeof archive_path, DL_DIR "/%s", saved);
+    pthread_mutex_lock(&g_jobs_lock);
+    snprintf(j->saved_name, sizeof j->saved_name, "%s", saved);
+    j->state = JS_EXTRACTING;
+    snprintf(j->message, sizeof j->message, "Unpacking %s...", saved);
+    j->got = 0;
+    {
+        struct stat st;
+        long long asize = (stat(archive_path, &st) == 0) ? (long long)st.st_size : 0;
+        if (asize > 0) j->total = asize;
+    }
+    j->dialog_opened = 0;
+    pthread_mutex_unlock(&g_jobs_lock);
+
+    mkdir_p(dest_dir);
+    /* A direct .nsp/.xci/.nsz/.nup download is not an archive: move it as-is. */
+    if (is_rom_file(saved)) {
+        char dest[760];
+        snprintf(dest, sizeof dest, "%s/%s", dest_dir, saved);
+        if (move_file(archive_path, dest) != 0) {
+            cleanup_download_files(job_id, saved);
+            job_fail(j, "could not move the game into its Eglantine folder");
+            return NULL;
+        }
+        cleanup_download_files(job_id, saved);
+        slog("job %d: moved %s -> %s", job_id, saved, dest);
+    } else {
+        extract_req_t ex;
+        memset(&ex, 0, sizeof ex);
+        ex.archive_path = archive_path;
+        ex.dest_dir = dest_dir;
+        ex.cancel = &j->cancel;
+        ex.done_bytes = &j->got;
+        ex.total_bytes = &j->total;
+        rc = extract_archive(&ex);
+        /* Never keep the archive (or a partial file) after an unpack attempt:
+           only the unpacked .nsp files belong in Eglantine's folders. */
+        cleanup_download_files(job_id, saved);
+        j->dialog_opened = 0;
+        if (rc != 0) {
+            if (j->cancel) job_fail(j, "cancelled");
+            else job_fail(j, ex.err[0] ? ex.err : "extraction failed");
+            return NULL;
+        }
+        slog("job %d: unpacked %s -> %s", job_id, saved, dest_dir);
+    }
+    add_library_entry(j->wp_id, j->title);
+    pthread_mutex_lock(&g_jobs_lock);
+    j->state = JS_DONE;
+    j->got = j->total > 0 ? j->total : 0;
+    snprintf(j->message, sizeof j->message, "In Eglantine - reopen EglantinePS5 and open its Library");
+    pthread_mutex_unlock(&g_jobs_lock);
+    slog("job %d: done (%s -> %s)", job_id, saved, dest_dir);
+    return NULL;
+}
+
+static int create_job(int wp_id, const char* title, const char* url, const char* host, const char* kind,
+                      const char* expected_filename, char* err, size_t errcap) {
+    if (!url || !*url) { snprintf(err, errcap, "missing url"); return -1; }
+    pthread_mutex_lock(&g_jobs_lock);
+    /* only one download/capture session at a time: stop any older active job */
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (g_jobs[i].used) {
+            int s = g_jobs[i].state;
+            if (s != JS_DONE && s != JS_FAILED && s != JS_CANCELLED) {
+                g_jobs[i].cancel = 1;
+                if (s == JS_BROWSER) {
+                    g_jobs[i].state = JS_CANCELLED;
+                    snprintf(g_jobs[i].message, sizeof g_jobs[i].message, "Replaced by a new download");
+                }
+            }
+        }
+    }
+    job_t* slot = NULL;
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (!g_jobs[i].used) { slot = &g_jobs[i]; break; }
+    }
+    if (!slot) {
+        /* reuse an inactive finished slot */
+        for (int i = 0; i < MAX_JOBS; i++) {
+            int s = g_jobs[i].state;
+            if (s == JS_DONE || s == JS_FAILED || s == JS_CANCELLED) {
+                if (g_jobs[i].thread_started) pthread_join(g_jobs[i].thread, NULL);
+                slot = &g_jobs[i];
+                break;
+            }
+        }
+    }
+    if (!slot) { pthread_mutex_unlock(&g_jobs_lock); snprintf(err, errcap, "too many active downloads"); return -1; }
+    memset(slot, 0, sizeof *slot);
+    slot->used = 1;
+    slot->id = ++g_job_seq;
+    slot->wp_id = wp_id;
+    snprintf(slot->title, sizeof slot->title, "%s", title ? title : "");
+    snprintf(slot->option_url, sizeof slot->option_url, "%s", url);
+    snprintf(slot->host, sizeof slot->host, "%s", host ? host : "");
+    snprintf(slot->kind, sizeof slot->kind, "%s", kind && *kind ? kind : "game");
+    if (expected_filename && *expected_filename) {
+        safe_filename(expected_filename, slot->expected_filename, sizeof slot->expected_filename);
+        /* remove non-extension junk: only keep if it has an archive extension */
+        if (!strchr(slot->expected_filename, '.')) slot->expected_filename[0] = 0;
+    }
+    slot->started_ms = now_ms();
+    slot->state = JS_NONE;
+    snprintf(slot->message, sizeof slot->message, "Queued");
+    int id = slot->id;
+    if (pthread_create(&slot->thread, NULL, job_thread, slot) != 0) {
+        slot->used = 0;
+        pthread_mutex_unlock(&g_jobs_lock);
+        snprintf(err, errcap, "could not start download thread");
+        return -1;
+    }
+    slot->thread_started = 1;
+    pthread_mutex_unlock(&g_jobs_lock);
+    return id;
+}
+
+static cJSON* job_json_locked(job_t* j) {
+    cJSON* o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "id", j->id);
+    cJSON_AddNumberToObject(o, "wpId", j->wp_id);
+    cJSON_AddStringToObject(o, "title", j->title);
+    cJSON_AddStringToObject(o, "kind", j->kind);
+    cJSON_AddStringToObject(o, "host", j->host);
+    const char* st = "idle";
+    int code = j->state;
+    if (code == JS_BROWSER) st = "browser";
+    else if (code == JS_DOWNLOADING) st = "downloading";
+    else if (code == JS_EXTRACTING) st = "extracting";
+    else if (code == JS_DONE) st = "done";
+    else if (code == JS_FAILED) st = "failed";
+    else if (code == JS_CANCELLED) st = "cancelled";
+    cJSON_AddStringToObject(o, "state", st);
+    cJSON_AddStringToObject(o, "browserUrl", j->browser_url);
+    cJSON_AddStringToObject(o, "message", j->message);
+    cJSON_AddStringToObject(o, "error", j->error);
+    cJSON_AddNumberToObject(o, "got", (double)j->got);
+    cJSON_AddNumberToObject(o, "total", (double)j->total);
+    cJSON_AddStringToObject(o, "savedName", j->saved_name);
+    cJSON_AddBoolToObject(o, "dialogOpened", j->dialog_opened != 0);
+    cJSON_AddNumberToObject(o, "elapsedMs", (double)(now_ms() - j->started_ms));
+    return o;
+}
+
+/* ------------------------------------------------------------------ HTTP server */
+
+static int send_all_fd(int fd, const char* data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, data + off, len - off, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static void respond(int fd, int status, const char* ctype, const char* body, size_t len) {
+    char head[512];
+    int hl = snprintf(head, sizeof head,
+                      "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+                      status, status == 200 ? "OK" : status == 404 ? "Not Found" : status == 400 ? "Bad Request" : "Error",
+                      ctype, len);
+    send_all_fd(fd, head, (size_t)hl);
+    if (len) send_all_fd(fd, body, len);
+}
+
+static void respond_json(int fd, int status, cJSON* root) {
+    char* s = cJSON_PrintUnformatted(root);
+    respond(fd, status, "application/json", s ? s : "{}", s ? strlen(s) : 2);
+    free(s);
+}
+
+static void respond_err(int fd, int status, const char* msg) {
+    cJSON* o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "error", msg ? msg : "error");
+    respond_json(fd, status, o);
+    cJSON_Delete(o);
+}
+
+static char* query_param(const char* query, const char* key, char* out, size_t cap) {
+    out[0] = 0;
+    if (!query) return out;
+    size_t kl = strlen(key);
+    const char* p = query;
+    while (p && *p) {
+        if (!strncmp(p, key, kl) && p[kl] == '=') {
+            const char* v = p + kl + 1;
+            const char* e = strchr(v, '&');
+            size_t n = e ? (size_t)(e - v) : strlen(v);
+            if (n >= cap) n = cap - 1;
+            memcpy(out, v, n);
+            out[n] = 0;
+            char dec[512];
+            url_decode(out, dec, sizeof dec);
+            snprintf(out, cap, "%s", dec);
+            return out;
+        }
+        p = strchr(p, '&');
+        if (p) p++;
+    }
+    return out;
+}
+
+static void handle_api(int fd, const char* method, const char* path, const char* query, const char* body, size_t bodylen) {
+    if (!strcmp(path, "/api/jobs")) {
+        cJSON* o = cJSON_CreateObject();
+        cJSON* arr = cJSON_CreateArray();
+        pthread_mutex_lock(&g_jobs_lock);
+        for (int i = 0; i < MAX_JOBS; i++) {
+            if (!g_jobs[i].used) continue;
+            cJSON* jj = job_json_locked(&g_jobs[i]);
+            cJSON_AddItemToArray(arr, jj);
+        }
+        pthread_mutex_unlock(&g_jobs_lock);
+        cJSON_AddItemToObject(o, "jobs", arr);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strcmp(path, "/api/shutdown")) {
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "ok", 1);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        slog("shutdown requested");
+        _exit(0);
+    }
+    if (!strcmp(path, "/api/status")) {
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "service", "switchd");
+        cJSON_AddStringToObject(o, "version", SVC_VERSION);
+        pthread_mutex_lock(&g_cat_lock);
+        int count = 0, pending = 0, excluded = 0, total = g_ngames;
+        for (int i = 0; i < g_ngames; i++) {
+            if (g_games[i].check == 1) count++;
+            else if (g_games[i].check == 0 || g_games[i].check == 3) pending++;
+            else excluded++;
+        }
+        pthread_mutex_unlock(&g_cat_lock);
+        cJSON_AddNumberToObject(o, "catalog", count);
+        cJSON_AddNumberToObject(o, "catalogTotal", total);
+        cJSON_AddNumberToObject(o, "verifyPending", pending);
+        cJSON_AddNumberToObject(o, "verifyExcluded", excluded);
+        cJSON_AddBoolToObject(o, "verifying", pending > 0);
+        cJSON_AddBoolToObject(o, "crawling", g_crawling != 0);
+        cJSON_AddNumberToObject(o, "crawlPage", g_crawl_page);
+        cJSON_AddNumberToObject(o, "crawlPages", g_crawl_pages);
+        cJSON_AddNumberToObject(o, "crawlTotal", g_crawl_total);
+        cJSON_AddStringToObject(o, "crawlError", g_crawl_err);
+        pthread_mutex_lock(&g_lib_lock);
+        int inst = g_ninstalled;
+        pthread_mutex_unlock(&g_lib_lock);
+        cJSON_AddNumberToObject(o, "installed", inst);
+        cJSON_AddNumberToObject(o, "freeBytes", g_free_bytes);
+        cJSON_AddNumberToObject(o, "totalBytes", g_total_bytes);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strcmp(path, "/api/categories")) {
+        cJSON* o = cJSON_CreateObject();
+        cJSON* arr = cJSON_CreateArray();
+        int counts[CAT_COUNT] = {0};
+        int total = 0;
+        pthread_mutex_lock(&g_cat_lock);
+        for (int i = 0; i < g_ngames; i++) {
+            if (g_games[i].check != 1) continue;
+            total++;
+            for (int b = 0; b < CAT_COUNT; b++)
+                if (g_games[i].catmask & (1u << b)) counts[b]++;
+        }
+        pthread_mutex_unlock(&g_cat_lock);
+        cJSON* all = cJSON_CreateObject();
+        cJSON_AddNumberToObject(all, "id", 0);
+        cJSON_AddStringToObject(all, "name", "All Games");
+        cJSON_AddNumberToObject(all, "count", total);
+        cJSON_AddItemToArray(arr, all);
+        cJSON* recent = cJSON_CreateObject();
+        cJSON_AddNumberToObject(recent, "id", -1);
+        cJSON_AddStringToObject(recent, "name", "Recently Added");
+        cJSON_AddNumberToObject(recent, "count", total);
+        cJSON_AddItemToArray(arr, recent);
+        for (int b = 0; b < CAT_COUNT; b++) {
+            if (!counts[b]) continue;
+            cJSON* c = cJSON_CreateObject();
+            cJSON_AddNumberToObject(c, "id", g_cats[b].id);
+            cJSON_AddStringToObject(c, "name", g_cats[b].name);
+            cJSON_AddNumberToObject(c, "count", counts[b]);
+            cJSON_AddItemToArray(arr, c);
+        }
+        cJSON_AddItemToObject(o, "items", arr);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strcmp(path, "/api/catalog")) {
+        char cat_s[32], sort_s[16], off_s[16], lim_s[16], q[160];
+        query_param(query, "cat", cat_s, sizeof cat_s);
+        query_param(query, "sort", sort_s, sizeof sort_s);
+        query_param(query, "offset", off_s, sizeof off_s);
+        query_param(query, "limit", lim_s, sizeof lim_s);
+        query_param(query, "q", q, sizeof q);
+        int cat = cat_s[0] ? atoi(cat_s) : 0;
+        int offset = off_s[0] ? atoi(off_s) : 0;
+        int limit = lim_s[0] ? atoi(lim_s) : 60;
+        if (limit <= 0 || limit > 120) limit = 60;
+        if (offset < 0) offset = 0;
+        int sortmode = 0; /* 0 az, 1 za, 2 new */
+        if (!strcasecmp(sort_s, "za")) sortmode = 1;
+        else if (!strcasecmp(sort_s, "new") || cat == -1) sortmode = 2;
+        int bit = -1;
+        if (cat > 0) bit = cat_bit(cat);
+        int* idx = NULL;
+        int nidx = 0;
+        pthread_mutex_lock(&g_cat_lock);
+        idx = malloc(sizeof(int) * (size_t)(g_ngames > 0 ? g_ngames : 1));
+        if (idx) {
+            for (int i = 0; i < g_ngames; i++) {
+                if (g_games[i].check != 1) continue; /* only console-downloadable games */
+                if (bit >= 0 && !(g_games[i].catmask & (1u << bit))) continue;
+                if (q[0] && !strcasestr(g_games[i].title, q)) continue;
+                idx[nidx++] = i;
+            }
+        }
+        /* sort with a simple global pointer for qsort (single-threaded under lock) */
+        extern game_t* g_sort_games;
+        g_sort_games = g_games;
+        int cmpmode = sortmode;
+        /* nested comparator via qsort_r is not portable; use insertion? 9.6k qsort with static globals protected by lock */
+        struct cmp_ctx { int mode; } ctx = {cmpmode};
+        (void)ctx;
+        /* define comparator as file-static using globals: */
+        extern int catalog_cmp(const void* a, const void* b);
+        extern int g_catalog_sort_mode;
+        g_catalog_sort_mode = cmpmode;
+        qsort(idx, (size_t)nidx, sizeof(int), catalog_cmp);
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddNumberToObject(o, "total", nidx);
+        cJSON_AddNumberToObject(o, "offset", offset);
+        cJSON* items = cJSON_CreateArray();
+        for (int k = offset; k < nidx && k < offset + limit; k++) {
+            game_t* g = &g_games[idx[k]];
+            cJSON* it = cJSON_CreateObject();
+            cJSON_AddNumberToObject(it, "id", g->wp_id);
+            cJSON_AddNumberToObject(it, "media", g->media_id);
+            cJSON_AddStringToObject(it, "title", g->title);
+            cJSON_AddStringToObject(it, "date", g->date);
+            cJSON_AddStringToObject(it, "fmt", g->formats);
+            cJSON_AddBoolToObject(it, "ready", g->installed != 0);
+            cJSON_AddItemToArray(items, it);
+        }
+        cJSON_AddItemToObject(o, "items", items);
+        pthread_mutex_unlock(&g_cat_lock);
+        free(idx);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strncmp(path, "/api/cover/", 11)) {
+        int media_id = atoi(path + 11);
+        if (media_id <= 0) { respond_err(fd, 400, "bad cover id"); return; }
+        char err[128] = {0};
+        if (fetch_cover_to_cache(media_id, err, sizeof err) != 0) {
+            respond_err(fd, 404, err);
+            return;
+        }
+        char cpath[512];
+        snprintf(cpath, sizeof cpath, "%s/%d.img", COVERS_DIR, media_id);
+        FILE* f = fopen(cpath, "rb");
+        if (!f) { respond_err(fd, 404, "cover missing"); return; }
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (sz <= 0 || sz > 8 * 1024 * 1024) { fclose(f); respond_err(fd, 404, "bad cover file"); return; }
+        char* buf = malloc((size_t)sz);
+        size_t rd = buf ? fread(buf, 1, (size_t)sz, f) : 0;
+        fclose(f);
+        if (!buf || rd != (size_t)sz) { free(buf); respond_err(fd, 500, "read cover failed"); return; }
+        const char* ct = "image/webp";
+        if (sz > 4 && buf[0] == (char)0x89 && buf[1] == 'P') ct = "image/png";
+        else if (sz > 3 && buf[0] == (char)0xFF && buf[1] == (char)0xD8) ct = "image/jpeg";
+        respond(fd, 200, ct, buf, (size_t)sz);
+        free(buf);
+        return;
+    }
+    if (!strncmp(path, "/api/game/", 10)) {
+        int wp_id = atoi(path + 10);
+        if (wp_id <= 0) { respond_err(fd, 400, "bad game id"); return; }
+        int refresh = query && strstr(query, "refresh=1") != NULL;
+        int status = 200;
+        char* out = build_game_detail_json(wp_id, refresh, &status);
+        if (!out) { respond_err(fd, status, "post could not be loaded from romslab"); return; }
+        cJSON* parsed = cJSON_ParseWithLength(out, strlen(out));
+        free(out);
+        if (parsed) {
+            cJSON_DeleteItemFromObjectCaseSensitive(parsed, "installed");
+            cJSON_AddBoolToObject(parsed, "installed", is_installed(wp_id));
+            respond_json(fd, 200, parsed);
+            cJSON_Delete(parsed);
+        } else {
+            respond_err(fd, 500, "bad detail json");
+        }
+        return;
+    }
+    if (!strcmp(path, "/api/download") && !strcmp(method, "POST")) {
+        cJSON* root = cJSON_ParseWithLength(body ? body : "", bodylen);
+        if (!root) { respond_err(fd, 400, "bad json"); return; }
+        int wp_id = ji(root, "wpId", 0);
+        const char* title = js(root, "title");
+        const char* url = js(root, "url");
+        const char* host = js(root, "host");
+        const char* kind = js(root, "kind");
+        const char* fname = js(root, "filename");
+        char err[200] = {0};
+        int id = create_job(wp_id, title, url, host, kind, fname, err, sizeof err);
+        cJSON_Delete(root);
+        if (id < 0) { respond_err(fd, 409, err); return; }
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddNumberToObject(o, "id", id);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strcmp(path, "/api/test_capture") && !strcmp(method, "POST")) {
+        cJSON* root = cJSON_ParseWithLength(body ? body : "", bodylen);
+        if (!root) { respond_err(fd, 400, "bad json"); return; }
+        const char* url = js(root, "url");
+        const char* fname = js(root, "filename");
+        char err[200] = {0};
+        int id = create_job(900000, "Test capture", url, "test", "game", fname, err, sizeof err);
+        cJSON_Delete(root);
+        if (id < 0) { respond_err(fd, 409, err); return; }
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddNumberToObject(o, "id", id);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strncmp(path, "/api/job/", 9)) {
+        int id = atoi(path + 9);
+        const char* sub = strchr(path + 9, '/');
+        int opened = sub && !strcmp(sub, "/opened");
+        pthread_mutex_lock(&g_jobs_lock);
+        job_t* j = job_by_id_locked(id);
+        if (!j) { pthread_mutex_unlock(&g_jobs_lock); respond_err(fd, 404, "no such job"); return; }
+        if (!strcmp(method, "POST") && opened) {
+            j->dialog_opened = 1;
+            pthread_mutex_unlock(&g_jobs_lock);
+            cJSON* o = cJSON_CreateObject();
+            cJSON_AddBoolToObject(o, "ok", 1);
+            respond_json(fd, 200, o);
+            cJSON_Delete(o);
+            return;
+        }
+        cJSON* o = job_json_locked(j);
+        pthread_mutex_unlock(&g_jobs_lock);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strncmp(path, "/api/cancel/", 12)) {
+        int id = atoi(path + 12);
+        pthread_mutex_lock(&g_jobs_lock);
+        job_t* j = job_by_id_locked(id);
+        if (j) {
+            j->cancel = 1;
+            if (j->state == JS_BROWSER) {
+                j->state = JS_CANCELLED;
+                snprintf(j->message, sizeof j->message, "Cancelled");
+            }
+        }
+        pthread_mutex_unlock(&g_jobs_lock);
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "ok", j != NULL);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strcmp(path, "/api/library")) {
+        /* simple scan of the two Eglantine folders */
+        cJSON* o = cJSON_CreateObject();
+        cJSON* arr = cJSON_CreateArray();
+        const char* dirs[2] = {EGL_ROMS, EGL_UPD};
+        for (int di = 0; di < 2; di++) {
+            DIR* d = opendir(dirs[di]);
+            if (!d) continue;
+            struct dirent* e;
+            while ((e = readdir(d))) {
+                if (e->d_name[0] == '.') continue;
+                char p[600];
+                snprintf(p, sizeof p, "%s/%s", dirs[di], e->d_name);
+                struct stat st;
+                if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+                cJSON* f = cJSON_CreateObject();
+                cJSON_AddStringToObject(f, "name", e->d_name);
+                cJSON_AddNumberToObject(f, "size", (double)st.st_size);
+                cJSON_AddStringToObject(f, "dir", di ? "updates" : "roms");
+                cJSON_AddItemToArray(arr, f);
+            }
+            closedir(d);
+        }
+        cJSON_AddItemToObject(o, "files", arr);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    respond_err(fd, 404, "unknown endpoint");
+}
+
+/* comparators for catalogue sorting (protected by g_cat_lock) */
+game_t* g_sort_games = NULL;
+int g_catalog_sort_mode = 0;
+int catalog_cmp(const void* pa, const void* pb) {
+    int ia = *(const int*)pa, ib = *(const int*)pb;
+    game_t* a = &g_sort_games[ia];
+    game_t* b = &g_sort_games[ib];
+    if (g_catalog_sort_mode == 2) {
+        int c = strcmp(b->date, a->date);
+        if (c) return c;
+    } else {
+        int c = strcasecmp(a->title, b->title);
+        if (g_catalog_sort_mode == 1) c = -c;
+        if (c) return c;
+    }
+    return strcmp(a->title, b->title);
+}
+
+static void* conn_thread(void* arg) {
+    int fd = (int)(intptr_t)arg;
+    struct timeval tv = {10, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    const size_t buf_cap = 256 * 1024;
+    char* buf = malloc(buf_cap + 1);
+    if (!buf) { close(fd); return NULL; }
+    size_t got = 0;
+    /* read headers */
+    char* hdr_end = NULL;
+    while (got < 64 * 1024) {
+        ssize_t n = recv(fd, buf + got, 64 * 1024 - got, 0);
+        if (n <= 0) break;
+        got += (size_t)n;
+        buf[got] = 0;
+        hdr_end = strstr(buf, "\r\n\r\n");
+        if (hdr_end) break;
+    }
+    if (!hdr_end) { free(buf); close(fd); return NULL; }
+    size_t header_len = (size_t)(hdr_end - buf) + 4;
+    size_t content_len = 0;
+    char* cl = strcasestr(buf, "Content-Length:");
+    if (cl && cl < hdr_end) content_len = (size_t)atol(cl + 15);
+    if (content_len > 1024 * 1024) content_len = 1024 * 1024;
+    while (got < buf_cap && got < header_len + content_len) {
+        size_t want = buf_cap - got;
+        if (got < header_len + content_len && want > header_len + content_len - got)
+            want = header_len + content_len - got;
+        ssize_t n = recv(fd, buf + got, want, 0);
+        if (n <= 0) break;
+        got += (size_t)n;
+        buf[got] = 0;
+    }
+    if (got > buf_cap) got = buf_cap;
+    buf[got] = 0;
+    char method[16] = {0}, target[2048] = {0};
+    sscanf(buf, "%15s %2047s", method, target);
+    char* q = strchr(target, '?');
+    const char* query = NULL;
+    if (q) { *q = 0; query = q + 1; }
+    const char* body = (got > header_len) ? buf + header_len : "";
+    size_t bodylen = got > header_len ? got - header_len : 0;
+    if (bodylen > content_len && content_len > 0) bodylen = content_len;
+    handle_api(fd, method, target, query, body, bodylen);
+    free(buf);
+    close(fd);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ main */
+
+int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+    mkdir_p(DATA_ROOT);
+    mkdir_p(COVERS_DIR);
+    mkdir_p(POSTS_DIR);
+    mkdir_p(DL_DIR);
+    mkdir_p(EGL_ROOT);
+    mkdir_p(EGL_ROMS);
+    mkdir_p(EGL_UPD);
+    sweep_download_dir();
+    sweep_archive_files(EGL_ROMS);
+    sweep_archive_files(EGL_UPD);
+    slog("switchd %s starting", SVC_VERSION);
+    refresh_space();
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    load_catalog();
+    load_library();
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) { slog("socket failed: %d", errno); return 1; }
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(SVC_PORT);
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(srv, (struct sockaddr*)&sa, sizeof sa) != 0) {
+        slog("bind 127.0.0.1:%d failed: %d (already running?)", SVC_PORT, errno);
+        close(srv);
+        return 0;
+    }
+    if (listen(srv, 32) != 0) { slog("listen failed: %d", errno); close(srv); return 1; }
+    slog("listening on 127.0.0.1:%d", SVC_PORT);
+
+    pthread_t crawler;
+    if (pthread_create(&crawler, NULL, crawl_thread, NULL) != 0) slog("crawl thread failed");
+    else pthread_detach(crawler);
+
+    for (int i = 0; i < 6; i++) {
+        pthread_t vt;
+        if (pthread_create(&vt, NULL, verify_thread_fn, NULL) == 0) pthread_detach(vt);
+        else slog("verify thread %d failed", i);
+    }
+
+    for (;;) {
+        struct sockaddr_in ca;
+        socklen_t cl = sizeof ca;
+        int cfd = accept(srv, (struct sockaddr*)&ca, &cl);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            usleep(100000);
+            continue;
+        }
+        pthread_t th;
+        if (pthread_create(&th, NULL, conn_thread, (void*)(intptr_t)cfd) == 0) pthread_detach(th);
+        else close(cfd);
+    }
+    return 0;
+}

@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Switch Store</title>
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23e60012'/%3E%3C/svg%3E" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">
+        <span class="logo"></span>
+        <div>
+          <h1>Switch Store</h1>
+          <p id="subtitle">catalogue for EglantinePS5</p>
+        </div>
+      </div>
+
+      <div class="search">
+        <input id="q" type="search" placeholder="Search 0 games" autocomplete="off" spellcheck="false" />
+        <kbd>/</kbd>
+      </div>
+
+      <nav class="actions">
+        <button id="open-library" class="ghost" type="button">Library <span id="lib-count">0</span></button>
+        <button id="open-settings" class="ghost" type="button">Settings</button>
+      </nav>
+    </header>
+
+    <div class="strip">
+      <div class="chips" id="formats">
+        <button class="chip on" data-format="" type="button">All</button>
+        <button class="chip" data-format="NSP" type="button">NSP</button>
+        <button class="chip" data-format="XCI" type="button">XCI</button>
+        <button class="chip" data-format="NSZ" type="button">NSZ</button>
+      </div>
+
+      <div class="strip-right">
+        <span id="catalog-state" class="muted">catalogue not built yet</span>
+        <button id="refresh" class="ghost small" type="button">Refresh catalogue</button>
+        <select id="sort" aria-label="sort">
+          <option value="new">Newest</option>
+          <option value="az">A – Z</option>
+          <option value="za">Z – A</option>
+        </select>
+      </div>
+    </div>
+
+    <main>
+      <section id="grid" class="grid" aria-live="polite"></section>
+      <div id="grid-empty" class="empty hidden">
+        <h2>Nothing here yet</h2>
+        <p>Build the catalogue first - it reads the listings from romslab, no downloads.</p>
+        <button id="refresh-empty" class="primary" type="button">Build catalogue</button>
+      </div>
+      <div id="more-wrap" class="more-wrap">
+        <button id="more" class="ghost hidden" type="button">Load more</button>
+      </div>
+    </main>
+
+    <footer class="foot">
+      <span id="foot-lan" class="muted"></span>
+      <span class="muted">The console pulls games from here. Nothing leaves this network.</span>
+    </footer>
+
+    <!-- game detail -->
+    <div id="detail" class="sheet hidden" role="dialog" aria-modal="true">
+      <div class="sheet-body detail-body">
+        <button class="close" data-close="detail" type="button" aria-label="close">×</button>
+        <div class="detail-left">
+          <img id="d-cover" alt="" />
+        </div>
+        <div class="detail-right">
+          <p id="d-kicker" class="kicker"></p>
+          <h2 id="d-title"></h2>
+          <div id="d-badges" class="badges"></div>
+          <p id="d-desc" class="muted"></p>
+
+          <div id="d-links" class="links"></div>
+
+          <div class="row">
+            <button id="d-install" class="primary" type="button">Get game</button>
+            <a id="d-page" class="ghost" target="_blank" rel="noreferrer">Source page</a>
+          </div>
+
+          <details class="manual">
+            <summary>Host didn't give a direct link? Paste one</summary>
+            <textarea id="d-manual" rows="3" placeholder="https://.../Some-Game.rar"></textarea>
+            <p class="muted">One per line. Type the kind after a space if you like: <code>update</code>, <code>dlc</code>.</p>
+            <button id="d-manual-go" class="ghost" type="button">Queue these links</button>
+          </details>
+        </div>
+      </div>
+    </div>
+
+    <!-- library -->
+    <div id="library" class="sheet hidden" role="dialog" aria-modal="true">
+      <div class="sheet-body">
+        <button class="close" data-close="library" type="button" aria-label="close">×</button>
+        <h2>Library</h2>
+        <p class="muted">What the console can see right now.</p>
+        <div id="lib-list" class="lib-list"></div>
+      </div>
+    </div>
+
+    <!-- settings -->
+    <div id="settings" class="sheet hidden" role="dialog" aria-modal="true">
+      <div class="sheet-body">
+        <button class="close" data-close="settings" type="button" aria-label="close">×</button>
+        <h2>Settings</h2>
+
+        <div class="field">
+          <label for="s-url">Address for the console</label>
+          <div class="copy-row">
+            <code id="s-url">-</code>
+            <button class="ghost small" data-copy="s-url" type="button">Copy</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="s-token">RomM token</label>
+          <div class="copy-row">
+            <code id="s-token">-</code>
+            <button class="ghost small" data-copy="s-token" type="button">Copy</button>
+          </div>
+          <p class="muted">Settings → Downloads → add source → RomM, then paste these two.</p>
+        </div>
+
+        <div class="field">
+          <label for="s-port">Port</label>
+          <input id="s-port" type="number" min="1" max="65535" />
+          <p class="muted">Changing the port needs a restart of the store.</p>
+        </div>
+
+        <div class="field">
+          <label for="s-pass">Storefront password <span class="muted">(optional)</span></label>
+          <input id="s-pass" type="password" placeholder="leave empty for none on the LAN" />
+        </div>
+
+        <label class="toggle"><input id="s-archives" type="checkbox" /> delete archives after unpacking</label>
+
+        <div class="field">
+          <span class="muted" id="s-caps"></span>
+        </div>
+
+        <div class="row">
+          <button id="s-save" class="primary" type="button">Save</button>
+          <button id="s-rotate" class="ghost" type="button">New token</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- queue -->
+    <button id="queue-toggle" class="queue-fab hidden" type="button">
+      <span id="queue-label">Queue</span>
+    </button>
+    <div id="queue" class="queue hidden">
+      <div class="queue-head">
+        <strong>Downloads</strong>
+        <button class="close" data-close="queue" type="button" aria-label="close">×</button>
+      </div>
+      <div id="queue-list" class="queue-list"></div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

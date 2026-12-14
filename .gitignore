@@ -1,0 +1,15 @@
+# Runtime data — catalogue, downloaded games, covers, settings/token, browser profile
+data/
+node_modules/
+*.log
+
+# Build outputs
+dist/
+native/build/
+native/package/
+native/tools/stubs/out/
+native/src/fonts.h
+
+# OS junk
+.DS_Store
+Thumbs.db

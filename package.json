@@ -1,0 +1,27 @@
+{
+  "name": "switch-store",
+  "version": "2.4.0",
+  "description": "A Switch game store for jailbroken PS5s: a native console storefront (PPSA99420) that crawls romslab, resolves download links and unpacks ROMs straight into EglantinePS5 — plus a zero-dependency PC storefront / RomM server.",
+  "license": "GPL-3.0-or-later",
+  "funding": {
+    "type": "individual",
+    "url": "https://ko-fi.com/action_man"
+  },
+  "private": true,
+  "type": "module",
+  "keywords": [
+    "ps5",
+    "homebrew",
+    "eglantineps5",
+    "romm",
+    "switch",
+    "storefront"
+  ],
+  "scripts": {
+    "start": "node server.mjs",
+    "scrape": "node scripts/scrape.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
