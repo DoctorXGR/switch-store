@@ -1,14 +1,14 @@
-# Switch Store — native PS5 app (PPSA99420)
+# Switch Store — native PS5 app (PPSA99422)
 
 The storefront as a **native title on the PS5** that works entirely on the
-console. It is distributed as a single folder (`PPSA99420`) that you copy into
+console. It is distributed as a single folder (`PPSA99422`) that you copy into
 `/data/homebrew/`; nothing is fetched from a PC. The bundled console-side
 service payload (`switchd.elf`) talks to romslab.com over HTTPS, resolves the
 FileKeeper download link on the console, downloads the archive directly to the
 console and unpacks it into EglantinePS5's folders.
 
 ```
- PS5: Switch Store (PPSA99420, SDL UI)        PS5: switchd.elf (service payload)
+ PS5: Switch Store (PPSA99422, SDL UI)        PS5: switchd.elf (service payload)
  ─────────────────────────────────────       ───────────────────────────────────
  categories, cover grid, detail  ──loopback──►  catalogue crawl (romslab WP API)
  download progress / library       (34279)      cover cache, post link parser
@@ -16,6 +16,21 @@ console and unpacks it into EglantinePS5's folders.
       ▼                                              ▼  unpack (libarchive)
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
+
+## v2.9.3 changes
+
+- **New unique title ID `PPSA99422`** (was `PPSA99420`, which is shared with
+  PS5MC/Kodi and the OdobGames fork on the homebrew catalog). The package folder
+  is `native/package/PPSA99422/`, `sce_sys/param.json` carries `titleId`
+  `PPSA99422`, `contentId` `UP9000-PPSA99422_00-SWITCHSTORE00001`, `conceptId`
+  `99422`, and all install/update paths use `/data/homebrew/PPSA99422/` and
+  `SwitchStore-PPSA99422-*.zip`. Version bumped to 2.9.3
+  (`contentVersion` `02.009.003`).
+- **One-time manual migration from 2.9.2:** copy `PPSA99422/` to
+  `/data/homebrew/` and remove `/data/homebrew/PPSA99420/` (the old ID now
+  belongs to the other apps). The old PPSA99420 build will not auto-update
+  into the new title ID — the updater cannot move a title between IDs.
+- Everything from v2.9.2 below is included.
 
 ## v2.9.2 changes
 
@@ -85,7 +100,7 @@ console and unpacks it into EglantinePS5's folders.
 - **Works on other consoles' setups.** Two assumptions only held on the dev
   PS5 and are fixed:
   - The bundled payloads are read from the title's own package first
-    (`/app0/switchd.elf`, `/app0/updater.elf`). `/data/homebrew/PPSA99420/...`
+    (`/app0/switchd.elf`, `/app0/updater.elf`). `/data/homebrew/PPSA99422/...`
     stays as a fallback. A normal title sandbox does not see `/data`; only
     loaders that overlay it (e.g. ShadowMountPlus fakelib) do.
   - App logs fall back to `/download0/switchstore/app.log` when
@@ -146,10 +161,10 @@ console and unpacks it into EglantinePS5's folders.
 - **Automatic updates.** `switchd` gained an update thread:
   - `GET https://api.github.com/repos/DoctorXGR/switch-store/releases/latest`
     on boot (after 5 s) and every 15 minutes. A newer `tag_name` downloads the
-    matching `SwitchStore-PPSA99420-*.zip` asset to
+    matching `SwitchStore-PPSA99422-*.zip` asset to
     `/data/switchstore/update/latest.zip`.
   - `extract_update_zip()` (in `service/extract.c`) unpacks only
-    `PPSA99420/` paths into `/data/switchstore/update/stage`, rejecting
+    `PPSA99422/` paths into `/data/switchstore/update/stage`, rejecting
     absolute paths, `..` components, backslashes and drive prefixes, and checks
     for `eboot.bin` + `switchd.elf` before writing a `stage/ready` tag.
   - `/api/status` exposes `updateState`, `updateVersion`, `updateMessage` and
@@ -159,7 +174,7 @@ console and unpacks it into EglantinePS5's folders.
     `busyJobs == 0` and no download is running. It streams `updater.elf` from
     the package to `elfldr` (`J_APPLY_UPD`), which stops `switchd` through
     `/api/shutdown`, kills the running title, copies the staged
-    `PPSA99420/` tree over `/data/homebrew/PPSA99420`, writes the applied tag
+    `PPSA99422/` tree over `/data/homebrew/PPSA99422`, writes the applied tag
     and relaunches the app. Update activity appears in the top bar and the
     Library screen.
   - `updater.elf` is built by `build-service.sh` alongside `switchd.elf`.
@@ -250,7 +265,7 @@ console and unpacks it into EglantinePS5's folders.
   `/data/eglantineps5/updates`), archives are deleted right after the unpack
   attempt, no firmware-specific kernel work (plain HTTP link resolving, no
   kstuff), no minimum firmware; clean-room `libc.prx` (6.02 / 12.70 / 13.60).
-  If your jailbreak has no elfldr, add `/data/homebrew/PPSA99420/switchd.elf`
+  If your jailbreak has no elfldr, add `/data/homebrew/PPSA99422/switchd.elf`
   to your loader's autoload list — the app will find the service on
   127.0.0.1:34279 either way.
 
@@ -351,22 +366,22 @@ SDL2_ttf / SDL2_image in `target/user/homebrew`), LLVM 21, `clang++`, `zlib` and
 
 ```bash
 # from the switch-store repo root, inside WSL
-bash native/build-service.sh    # service payload -> native/package/PPSA99420/switchd.elf
-bash native/build.sh            # SDL title      -> native/package/PPSA99420/eboot.bin
+bash native/build-service.sh    # service payload -> native/package/PPSA99422/switchd.elf
+bash native/build.sh            # SDL title      -> native/package/PPSA99422/eboot.bin
 ```
 
 `sce_sys/param.json` at the repo root is the committed copy of the package
-metadata (`titleId` `PPSA99420`). Both build scripts run
+metadata (`titleId` `PPSA99422`). Both build scripts run
 `native/tools/sync_param.py`, which sets its `contentVersion` from
 `package.json` (`2.9.2` -> `02.009.002`, PS5 `NN.NNN.NNN` format) and writes
-the same file into `native/package/PPSA99420/sce_sys/param.json` for the
+the same file into `native/package/PPSA99422/sce_sys/param.json` for the
 release ZIP. The homebrew catalog and consoles compare `contentVersion` to
 detect updates, so bump the version in `package.json` (plus `APP_VERSION` in
 `src/main.c` and `SVC_VERSION` in `service/switchd.c`) for every release,
 commit `sce_sys/param.json` with the release, then tag it.
 
 ```powershell
-# from Windows: upload package/PPSA99420 (eboot.bin, switchd.elf, sce_module/libc.prx, sce_sys/*)
+# from Windows: upload package/PPSA99422 (eboot.bin, switchd.elf, sce_module/libc.prx, sce_sys/*)
 # FTP 2121 — close Switch Store first; eboot.bin cannot be overwritten while running
 powershell -File native\tools\deploy.ps1 -Host_ <console-ip>
 ```
@@ -375,7 +390,7 @@ powershell -File native\tools\deploy.ps1 -Host_ <console-ip>
 `tools/stubs/*.S` with the host clang/lld and passes them to
 `ps5-native-tool link --stub`.
 
-Files live in `/data/homebrew/PPSA99420/`; state lives in `/data/switchstore/`:
+Files live in `/data/homebrew/PPSA99422/`; state lives in `/data/switchstore/`:
 
 ```
 catalog.tsv      cached catalogue (SS5, all five sources)

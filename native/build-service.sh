@@ -8,7 +8,7 @@ HB="$SDK/target/user/homebrew"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SVC="$ROOT/service"
 BUILD="$ROOT/build/svc"
-PKG="$ROOT/package/PPSA99420"
+PKG="$ROOT/package/PPSA99422"
 mkdir -p "$BUILD" "$PKG"
 
 # keep sce_sys/param.json contentVersion in sync with package.json version

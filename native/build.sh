@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the native Switch Store PS5 app (PPSA99420).
+# Build the native Switch Store PS5 app (PPSA99422).
 #
 # Run inside WSL where the PS5 payload SDK lives (from the repo root):
 #   bash native/build.sh
@@ -23,7 +23,7 @@ HB="$SDK/target/user/homebrew"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$ROOT/src"
 BUILD="$ROOT/build"
-PKG="$ROOT/package/PPSA99420"
+PKG="$ROOT/package/PPSA99422"
 P5="$ROOT/tools/ps5app"
 
 mkdir -p "$BUILD/obj" "$BUILD/host"

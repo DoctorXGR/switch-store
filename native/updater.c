@@ -1,13 +1,13 @@
 // Switch Store self-update payload (updater.elf).
 //
 // The console service (switchd) downloads a newer GitHub release zip and
-// unpacks only PPSA99420/ into /data/switchstore/update/stage/PPSA99420. The
+// unpacks only PPSA99422/ into /data/switchstore/update/stage/PPSA99422. The
 // SDL app then streams this payload to the console's ELF loader (port 9021)
 // and the updater:
 //   1. stops the running switchd service (POST /api/shutdown)
-//   2. kills the running Switch Store title (PPSA99420)
-//   3. copies the staged PPSA99420/ tree over /data/homebrew/PPSA99420
-//   4. records the applied release tag and relaunches PPSA99420.
+//   2. kills the running Switch Store title (PPSA99422)
+//   3. copies the staged PPSA99422/ tree over /data/homebrew/PPSA99422
+//   4. records the applied release tag and relaunches PPSA99422.
 //
 // Build: prospero-clang -O2 updater.c -lSceUserService -lSceSystemService -lSceSysmodule -lSceNet -o updater.elf
 #define _GNU_SOURCE
@@ -26,11 +26,11 @@
 #include <arpa/inet.h>
 
 #define UPDATE_DIR "/data/switchstore/update"
-#define STAGE_PKG UPDATE_DIR "/stage/PPSA99420"
+#define STAGE_PKG UPDATE_DIR "/stage/PPSA99422"
 #define STAGE_READY UPDATE_DIR "/stage/ready"
 #define APPLIED_FILE UPDATE_DIR "/applied"
 #define LOG_FILE UPDATE_DIR "/updater.log"
-#define PKG_DEST "/data/homebrew/PPSA99420"
+#define PKG_DEST "/data/homebrew/PPSA99422"
 #define SVC_PORT 34279
 
 int sceLncUtilLaunchApp(const char* titleId, const char** argv, void* param);
@@ -206,20 +206,20 @@ static void launch_title(void) {
     memset(&p, 0, sizeof p);
     p.size = sizeof p;
     p.user_id = uid;
-    unsigned rc = (unsigned)sceLncUtilLaunchApp("PPSA99420", 0, &p);
+    unsigned rc = (unsigned)sceLncUtilLaunchApp("PPSA99422", 0, &p);
     if (rc == 0x8094000cu) {
         kill_title();
         sleep(2);
-        rc = (unsigned)sceLncUtilLaunchApp("PPSA99420", 0, &p);
+        rc = (unsigned)sceLncUtilLaunchApp("PPSA99422", 0, &p);
     }
     if (rc < 0x80000000u) {
         sceLncUtilSetAppFocus(rc, 0);
         char msg[80];
-        snprintf(msg, sizeof msg, "relaunched PPSA99420 rc=0x%x", rc);
+        snprintf(msg, sizeof msg, "relaunched PPSA99422 rc=0x%x", rc);
         ulog(msg);
     } else {
         char msg[80];
-        snprintf(msg, sizeof msg, "relaunch PPSA99420 failed rc=0x%x", rc);
+        snprintf(msg, sizeof msg, "relaunch PPSA99422 failed rc=0x%x", rc);
         ulog(msg);
     }
 }

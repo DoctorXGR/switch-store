@@ -1,4 +1,4 @@
-// Dev helper payload: (re)launches Switch Store (PPSA99420) on the PS5 and
+// Dev helper payload: (re)launches Switch Store (PPSA99422) on the PS5 and
 // brings it to the front. Works from an elfldr (port 9021) payload context.
 //
 //   prospero-clang -O2 ps5launch.c -lSceUserService -lSceSystemService -lSceSysmodule -lSceNet -o ps5launch.elf
@@ -35,7 +35,7 @@ int main(void) {
     p.size = sizeof p;
     p.user_id = uid;
 
-    unsigned rc = (unsigned)sceLncUtilLaunchApp("PPSA99420", 0, &p);
+    unsigned rc = (unsigned)sceLncUtilLaunchApp("PPSA99422", 0, &p);
     printf("launch rc=0x%x\n", rc);
     fflush(stdout);
 
@@ -49,7 +49,7 @@ int main(void) {
             }
         }
         sleep(2);
-        rc = (unsigned)sceLncUtilLaunchApp("PPSA99420", 0, &p);
+        rc = (unsigned)sceLncUtilLaunchApp("PPSA99422", 0, &p);
         printf("relaunch rc=0x%x\n", rc);
         fflush(stdout);
     }

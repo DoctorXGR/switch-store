@@ -1,4 +1,4 @@
-// Switch Store - native PS5 app (PPSA99420)
+// Switch Store - native PS5 app (PPSA99422)
 //
 // A console-only storefront for Switch games: the bundled service payload
 // (switchd.elf, started through the console's ELF loader) fetches the romslab
@@ -35,17 +35,17 @@
 #include "browser_dialog.h"
 #include "audio.h"
 
-#define APP_VERSION "2.9.2"
+#define APP_VERSION "2.9.3"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is
    only visible inside the sandbox when the loader mounts it (e.g.
    ShadowMountPlus fakelib); keep those paths as fallbacks. */
 #define SERVICE_ELF_APP "/app0/switchd.elf"
-#define SERVICE_ELF_1 "/data/homebrew/PPSA99420/switchd.elf"
+#define SERVICE_ELF_1 "/data/homebrew/PPSA99422/switchd.elf"
 #define SERVICE_ELF_2 "/data/switchstore/switchd.elf"
 #define UPDATER_ELF_APP "/app0/updater.elf"
-#define UPDATER_ELF_1 "/data/homebrew/PPSA99420/updater.elf"
+#define UPDATER_ELF_1 "/data/homebrew/PPSA99422/updater.elf"
 #define UPDATER_ELF_2 "/data/switchstore/updater.elf"
 #define CONF_FILE "/data/switchstore.conf"
 /* /download0 is the title's persistent writable mount even when the loader

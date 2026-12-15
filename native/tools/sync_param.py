@@ -5,10 +5,10 @@ PS5 contentVersion is NN.NNN.NNN and both the console and the homebrew
 catalog compare it to detect updates, so it must go up on every release.
 package.json's X.Y.Z version maps straight onto it:
 
-    2.9.2  ->  02.009.002
+    2.9.3  ->  02.009.003
 
 Writes the committed source copy (sce_sys/param.json at the repo root) and
-the build package copy (native/package/PPSA99420/sce_sys/param.json).
+the build package copy (native/package/PPSA99422/sce_sys/param.json).
 Called by native/build.sh and native/build-service.sh; can also be run by
 hand: python3 native/tools/sync_param.py
 """
@@ -21,8 +21,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "sce_sys" / "param.json"
-PKG = ROOT / "native" / "package" / "PPSA99420" / "sce_sys" / "param.json"
-TITLE_ID = "PPSA99420"
+PKG = ROOT / "native" / "package" / "PPSA99422" / "sce_sys" / "param.json"
+TITLE_ID = "PPSA99422"
 
 
 def content_version(version: str) -> str:

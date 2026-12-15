@@ -66,5 +66,5 @@ typedef struct {
 } extract_req_t;
 int extract_archive(extract_req_t* req);
 
-/* App self-update zip: extracts only PPSA99420/ paths into stage_dir. */
+/* App self-update zip: extracts only PPSA99422/ paths into stage_dir. */
 int extract_update_zip(const char* zip_path, const char* stage_dir, char* err, size_t errcap);

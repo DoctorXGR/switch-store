@@ -6,7 +6,7 @@
 // kstuff / browser memory capture) is needed, so the service is not tied to a
 // specific firmware.
 //
-// The native SDL app (PPSA99420) talks to this service over loopback:
+// The native SDL app (PPSA99422) talks to this service over loopback:
 //   http://127.0.0.1:34279/api/...
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -35,7 +35,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.2"
+#define SVC_VERSION "2.9.3"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -3499,8 +3499,8 @@ static cJSON* job_json_locked(job_t* j) {
    The service checks the GitHub releases feed for DoctorXGR/switch-store and
    reports a newer release (with its release notes) to the app through
    /api/status. Nothing is downloaded until the user confirms in the app:
-   POST /api/update/install downloads the SwitchStore-PPSA99420-vX.zip asset
-   and unpacks it into /data/switchstore/update/stage/PPSA99420. The app
+   POST /api/update/install downloads the SwitchStore-PPSA99422-vX.zip asset
+   and unpacks it into /data/switchstore/update/stage/PPSA99422. The app
    notices state=ready in /api/status, streams updater.elf to elfldr, and the
    updater swaps the package in and relaunches the title. */
 
@@ -3794,7 +3794,7 @@ static int update_check_run(void) {
         const char* nm = js(a, "name");
         const char* url = js(a, "browser_download_url");
         if (!nm || !url || !*url || !ends_ci(nm, ".zip")) continue;
-        if (strstr(nm, "PPSA99420")) {
+        if (strstr(nm, "PPSA99422")) {
             snprintf(asset_name, sizeof asset_name, "%s", nm);
             snprintf(asset_url, sizeof asset_url, "%s", url);
             asset_size = ji(a, "size", 0);
@@ -3906,9 +3906,9 @@ static void* update_install_thread(void* arg) {
     }
     struct stat st;
     char p[500];
-    snprintf(p, sizeof p, "%s/stage/PPSA99420/eboot.bin", UPDATE_DIR);
+    snprintf(p, sizeof p, "%s/stage/PPSA99422/eboot.bin", UPDATE_DIR);
     int okpkg = stat(p, &st) == 0 && st.st_size > 100000;
-    snprintf(p, sizeof p, "%s/stage/PPSA99420/switchd.elf", UPDATE_DIR);
+    snprintf(p, sizeof p, "%s/stage/PPSA99422/switchd.elf", UPDATE_DIR);
     okpkg = okpkg && stat(p, &st) == 0 && st.st_size > 100000;
     if (!okpkg) {
         slog("update: package %s is missing eboot.bin/switchd.elf", tag);

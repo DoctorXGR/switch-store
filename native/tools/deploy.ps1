@@ -1,8 +1,8 @@
 ﻿param(
   [Parameter(Mandatory = $true)][string]$Host_,
-  [string]$PackageDir = (Join-Path $PSScriptRoot "..\package\PPSA99420"),
+  [string]$PackageDir = (Join-Path $PSScriptRoot "..\package\PPSA99422"),
   [int]$Port = 2121,
-  [string]$RemoteRoot = "/data/homebrew/PPSA99420"
+  [string]$RemoteRoot = "/data/homebrew/PPSA99422"
 )
 $ErrorActionPreference = "Stop"
 function New-FtpReq([string]$path, [string]$method) {

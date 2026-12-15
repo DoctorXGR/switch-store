@@ -1,4 +1,4 @@
-// Dev helper payload: kills Switch Store (PPSA99420) on the PS5 when it is running.
+// Dev helper payload: kills Switch Store (PPSA99422) on the PS5 when it is running.
 #include <stdio.h>
 #include <string.h>
 

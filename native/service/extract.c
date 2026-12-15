@@ -128,8 +128,8 @@ static int run_extract(struct archive* a, extract_req_t* req, int* extracted, in
     return -1;
 }
 
-/* Self-update package (SwitchStore-PPSA99420-vX.zip): extract every regular
-   file under PPSA99420/ into stage_dir, preserving the folder layout
+/* Self-update package (SwitchStore-PPSA99422-vX.zip): extract every regular
+   file under PPSA99422/ into stage_dir, preserving the folder layout
    (sce_module/, sce_sys/). Paths are validated: no absolute paths, no
    backslashes, no '..' components. The zip stays untouched. */
 int extract_update_zip(const char* zip_path, const char* stage_dir, char* err, size_t errcap) {
@@ -158,7 +158,7 @@ int extract_update_zip(const char* zip_path, const char* stage_dir, char* err, s
         if (!pathname) continue;
         while (pathname[0] == '.' && pathname[1] == '/') pathname += 2;
         if (archive_entry_filetype(entry) != AE_IFREG) continue;
-        if (strncmp(pathname, "PPSA99420/", 10) != 0) continue;
+        if (strncmp(pathname, "PPSA99422/", 10) != 0) continue;
         int bad = pathname[0] == '/' || strchr(pathname, '\\') != NULL || strchr(pathname, ':') != NULL;
         const char* p = pathname;
         while (!bad && *p) {
@@ -225,7 +225,7 @@ int extract_update_zip(const char* zip_path, const char* stage_dir, char* err, s
             snprintf(err, errcap, "archive error: %s", ae ? ae : "corrupt update zip");
             ret = -1;
         } else if (files == 0) {
-            snprintf(err, errcap, "update zip has no PPSA99420 files");
+            snprintf(err, errcap, "update zip has no PPSA99422 files");
             ret = -1;
         }
     }

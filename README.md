@@ -5,8 +5,8 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.9.2-e60012?style=flat-square)](../../releases/latest)
-  [![PS5](https://img.shields.io/badge/PS5-PPSA99420-003791?style=flat-square)](#install-on-ps5)
+  [![Version](https://img.shields.io/badge/version-2.9.3-e60012?style=flat-square)](../../releases/latest)
+  [![PS5](https://img.shields.io/badge/PS5-PPSA99422-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
   [![Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?style=flat-square&logo=kofi&logoColor=white)](https://ko-fi.com/action_man)
@@ -24,11 +24,11 @@ into two things that share one catalogue:
 
 | | What it is | Where it runs |
 | --- | --- | --- |
-| **Native PS5 app** | The main event. A real PS5 title (`PPSA99420`) with its own SDL UI and a bundled console-side service (`switchd.elf`). Fully self-contained: it crawls the catalogue, verifies every game, resolves download links and unpacks ROMs on the console itself. | The PS5 — nothing on a PC |
+| **Native PS5 app** | The main event. A real PS5 title (`PPSA99422`) with its own SDL UI and a bundled console-side service (`switchd.elf`). Fully self-contained: it crawls the catalogue, verifies every game, resolves download links and unpacks ROMs on the console itself. | The PS5 — nothing on a PC |
 | **PC storefront + RomM server** | The original zero-dependency Node server: a browser storefront with search, covers, a download queue and a library, plus a RomM-compatible API so EglantinePS5 can pull mirrored games. | Your PC on the LAN |
 
 ```
- ┌────────────────────── PS5 (PPSA99420) ──────────────────────┐
+ ┌────────────────────── PS5 (PPSA99422) ──────────────────────┐
  │  Switch Store SDL UI          switchd.elf (service payload) │
  │  categories · cover grid  ──►  catalogue crawl (romslab)    │
  │  detail · downloads            link verification / resolve  │
@@ -45,6 +45,18 @@ pages and files you ask it to, on your own network.
 ---
 
 ## Native PS5 app (`native/`)
+
+> **v2.9.3 — new unique title ID `PPSA99422` (one-time manual reinstall).**
+> - `PPSA99420` is already used by **PS5MC (Kodi)** and a fork listing on the
+>   PS5 homebrew catalog, so a console could only hold one of them. Switch Store
+>   is now its own title: **`PPSA99422`** (folder `PPSA99422/`, `titleId`,
+>   `contentId`, `conceptId` and every updater/launch path updated).
+> - **Installing v2.9.3:** copy the `PPSA99422/` folder from the release zip to
+>   `/data/homebrew/` and delete the old `/data/homebrew/PPSA99420/` folder
+>   (that title ID belongs to PS5MC/Kodi). Users coming from 2.9.2 need this
+>   one manual install; from here on in-app updates continue on `PPSA99422`.
+> - Ships everything from v2.9.2 below (FileKeeper URL fix, rwlock deadlock fix,
+>   catalogue/verifier fixes, bounded DNS, transfer watchdog).
 
 > **v2.9.2 — FileKeeper download error fixed, catalogue loading unblocked.**
 > - **Fixed `filekeeper page: URL using bad/illegal format or missing URL`.**
@@ -151,11 +163,11 @@ pages and files you ask it to, on your own network.
 >   Library as expected, and the badge and the list agree.
 > - **Automatic updates, console-side.** `switchd` checks the public
 >   `DoctorXGR/switch-store` GitHub releases feed on boot and every 15 minutes,
->   downloads a newer `SwitchStore-PPSA99420-vX.zip` directly on the console,
+>   downloads a newer `SwitchStore-PPSA99422-vX.zip` directly on the console,
 >   unpacks it to `/data/switchstore/update/stage` and marks it ready. Once no
 >   download is active the app streams the bundled `updater.elf` to `elfldr`;
 >   it stops the old service and title, swaps the package in
->   `/data/homebrew/PPSA99420` and relaunches the app. Update activity is shown
+>   `/data/homebrew/PPSA99422` and relaunches the app. Update activity is shown
 >   in the top bar and on the Library screen. The whole path stays on the
 >   console — no PC is involved.
 
@@ -266,7 +278,7 @@ pages and files you ask it to, on your own network.
 
 1. Grab the latest release zip from the
    [Releases page](../../releases/latest) (or build it — see below).
-2. Copy the `PPSA99420/` folder to `/data/homebrew/` on the console (FTP `2121`
+2. Copy the `PPSA99422/` folder to `/data/homebrew/` on the console (FTP `2121`
    in the usual jailbreak stack, or USB).
 3. A folder loader such as **ShadowMountPlus** registers it on the home screen
    within a few seconds.
@@ -276,7 +288,7 @@ pages and files you ask it to, on your own network.
    answers, v2.9.0 starts the same service inside the app — that needs the
    title sandbox to see `/data` (ShadowMountPlus's fakelib `/data` overlay, on
    by default). No `/data` and no `elfldr`? Enable ELF Loader in your HEN or
-   add `/data/homebrew/PPSA99420/switchd.elf` to your autoload list — the app
+   add `/data/homebrew/PPSA99422/switchd.elf` to your autoload list — the app
    shows exactly what is missing on the starting screen.
 5. First launch: wait for the crawl + verification pass to finish, pick a game,
    press **Cross**. When it says *In Eglantine*, open EglantinePS5's Library.
@@ -311,11 +323,11 @@ SDL2_ttf / SDL2_image archives in its `target/user/homebrew`), LLVM 21,
 # service payload (switchd.elf)
 bash native/build-service.sh
 
-# SDL title (eboot.bin -> native/package/PPSA99420/)
+# SDL title (eboot.bin -> native/package/PPSA99422/)
 bash native/build.sh
 ```
 
-Then upload `native/package/PPSA99420/` to `/data/homebrew/PPSA99420` on the
+Then upload `native/package/PPSA99422/` to `/data/homebrew/PPSA99422` on the
 console (FTP), e.g. with `native/tools/deploy.ps1`:
 
 ```powershell
@@ -504,7 +516,7 @@ pause/resume/cancel path is verified there (see above).
 
 - **ps5-homebrew-ui / ps5-native-app-boilerplate** (Ken / BlackBearReloaded,
   GPL-3.0-or-later) — the
-  PS5 title linker script, CRT and `ps5-native-tool` used to build `PPSA99420`,
+  PS5 title linker script, CRT and `ps5-native-tool` used to build `PPSA99422`,
   and the clean-room `libc.prx` runtime. See
   `native/tools/ps5app/LICENSE-ps5-homebrew-ui.txt`.
 - **cJSON** (MIT), **SQLite** (public domain), **Inter** fonts (SIL OFL 1.1,
