@@ -35,7 +35,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.8.0"
+#define SVC_VERSION "2.9.0"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -259,6 +259,41 @@ static void curl_common(CURL* c, int timeout) {
     curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
 }
 
+/* Easy-handle allocation / release.
+   In the payload build these are plain curl_easy_init()/curl_easy_cleanup().
+   Inside the native title (SWITCHD_INPROC) curl_easy_cleanup() blocks for a
+   long time while tearing down a TLS connection, so handles are reset and
+   parked here, then reused by curl_new(). */
+#define CURL_PARK_MAX 24
+static CURL* g_curl_park[CURL_PARK_MAX];
+static int g_curl_park_n;
+static pthread_mutex_t g_curl_park_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static CURL* curl_new(void) {
+#ifdef SWITCHD_INPROC
+    CURL* c = NULL;
+    pthread_mutex_lock(&g_curl_park_lock);
+    if (g_curl_park_n > 0) c = g_curl_park[--g_curl_park_n];
+    pthread_mutex_unlock(&g_curl_park_lock);
+    if (c) { curl_easy_reset(c); return c; }
+#endif
+    return curl_easy_init();
+}
+
+static void curl_dispose(CURL* c) {
+    if (!c) return;
+#ifdef SWITCHD_INPROC
+    pthread_mutex_lock(&g_curl_park_lock);
+    if (g_curl_park_n < CURL_PARK_MAX) {
+        g_curl_park[g_curl_park_n++] = c;
+        c = NULL;
+    }
+    pthread_mutex_unlock(&g_curl_park_lock);
+    if (!c) return;
+#endif
+    curl_easy_cleanup(c);
+}
+
 /* Reusable easy-handle pool: covers and API calls keep their HTTP keep-alive
    connections (and TLS sessions) alive between requests instead of opening a
    fresh handshake for every cover. */
@@ -280,7 +315,7 @@ static CURL* curl_pool_acquire(void) {
     if (!c) {
         for (int i = 0; i < CURL_POOL_N; i++) {
             if (!g_curl_pool[i]) {
-                c = curl_easy_init();
+                c = curl_new();
                 if (c) {
                     curl_common(c, 30);
                     g_curl_pool[i] = c;
@@ -292,7 +327,7 @@ static CURL* curl_pool_acquire(void) {
     }
     pthread_mutex_unlock(&g_curl_pool_lock);
     if (!c) {
-        c = curl_easy_init();
+        c = curl_new();
         if (c) curl_common(c, 30);
     }
     return c;
@@ -309,7 +344,7 @@ static void curl_pool_release(CURL* c) {
         }
     }
     pthread_mutex_unlock(&g_curl_pool_lock);
-    curl_easy_cleanup(c); /* pool was full: this handle was temporary */
+    curl_dispose(c); /* pool was full: this handle was temporary */
 }
 
 /* GET a URL into memory. Returns 0 on transport success (check *status). */
@@ -340,6 +375,7 @@ static int curl_get_mem(const char* url, char** out, size_t* outlen, long* statu
     curl_pool_release(c);
     if (status) *status = st;
     if (rc != CURLE_OK) {
+        slog("curl_get_mem: rc=%d (%s) err='%s' url=%.140s", (int)rc, curl_easy_strerror(rc), ebuf, url);
         free(m.data);
         return -1;
     }
@@ -359,7 +395,7 @@ typedef struct {
 static vcurl_t* vcurl_new(void) {
     vcurl_t* v = calloc(1, sizeof *v);
     if (!v) return NULL;
-    v->c = curl_easy_init();
+    v->c = curl_new();
     if (!v->c) { free(v); return NULL; }
     struct curl_blob blob = {(void*)orbit_ca_pem, orbit_ca_pem_len, CURL_BLOB_COPY};
     curl_easy_setopt(v->c, CURLOPT_CAINFO_BLOB, &blob);
@@ -377,7 +413,7 @@ static vcurl_t* vcurl_new(void) {
     curl_easy_setopt(v->c, CURLOPT_TCP_KEEPALIVE, 1L);
     v->m.max = 32 * 1024 * 1024;
     v->m.data = malloc(32768);
-    if (!v->m.data) { curl_easy_cleanup(v->c); free(v); return NULL; }
+    if (!v->m.data) { curl_dispose(v->c); free(v); return NULL; }
     v->m.cap = 32768;
     v->m.data[0] = 0;
     curl_easy_setopt(v->c, CURLOPT_WRITEFUNCTION, mem_write);
@@ -387,7 +423,7 @@ static vcurl_t* vcurl_new(void) {
 
 static void vcurl_free(vcurl_t* v) {
     if (!v) return;
-    if (v->c) curl_easy_cleanup(v->c);
+    if (v->c) curl_dispose(v->c);
     free(v->m.data);
     free(v);
 }
@@ -406,7 +442,10 @@ static int vcurl_get(vcurl_t* v, const char* url, char** out, size_t* outlen, lo
     long st = 0;
     curl_easy_getinfo(v->c, CURLINFO_RESPONSE_CODE, &st);
     if (status) *status = st;
-    if (rc != CURLE_OK) return -1;
+    if (rc != CURLE_OK) {
+        slog("vcurl_get: rc=%d (%s) url=%.140s", (int)rc, curl_easy_strerror(rc), url);
+        return -1;
+    }
     char* copy = malloc(v->m.len + 1);
     if (!copy) return -1;
     memcpy(copy, v->m.data, v->m.len + 1);
@@ -457,11 +496,19 @@ static char g_crawl_err[200] = {0};
 static double g_free_bytes = 0, g_total_bytes = 0;
 
 static void refresh_space(void) {
+#ifdef SWITCHD_INPROC
+    /* statvfs() crashes the native title runtime (it is fine in the payload
+       process), so the in-process fallback leaves free space unknown and the
+       app simply hides the free-space note. */
+    g_free_bytes = 0;
+    g_total_bytes = 0;
+#else
     struct statvfs vfs;
     if (statvfs(EGL_ROOT, &vfs) == 0) {
         g_free_bytes = (double)vfs.f_bavail * (double)vfs.f_frsize;
         g_total_bytes = (double)vfs.f_blocks * (double)vfs.f_frsize;
     }
+#endif
 }
 
 static int cat_bit(int id) {
@@ -864,13 +911,13 @@ static size_t wp_totals_header(char* data, size_t size, size_t n, void* ud) {
 static void probe_wp_totals_url(const char* url, wp_totals_t* t) {
     t->total = 0;
     t->pages = 0;
-    CURL* c = curl_easy_init();
+    CURL* c = curl_new();
     if (!c) return;
     membuf_t m;
     memset(&m, 0, sizeof m);
     m.max = 65536;
     m.data = malloc(8192);
-    if (!m.data) { curl_easy_cleanup(c); return; }
+    if (!m.data) { curl_dispose(c); return; }
     m.cap = 8192;
     curl_common(c, 30);
     curl_easy_setopt(c, CURLOPT_URL, url);
@@ -879,7 +926,7 @@ static void probe_wp_totals_url(const char* url, wp_totals_t* t) {
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
     curl_easy_perform(c);
-    curl_easy_cleanup(c);
+    curl_dispose(c);
     free(m.data);
 }
 
@@ -2273,7 +2320,7 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
                               char* err, size_t errcap) {
     out_url[0] = 0;
     int ret = -1;
-    CURL* c = curl_easy_init();
+    CURL* c = curl_new();
     if (!c) { snprintf(err, errcap, "curl init failed"); return -1; }
     struct curl_slist* hdr = NULL;
     membuf_t m;
@@ -2408,7 +2455,7 @@ done:
     free(body);
     free(m.data);
     if (hdr) curl_slist_free_all(hdr);
-    curl_easy_cleanup(c);
+    curl_dispose(c);
     return ret;
 }
 
@@ -2604,7 +2651,7 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
         d.total = known_total > 0 ? known_total : -1;
         j->got = have;
         if (j->total <= 0 && d.total > 0) j->total = d.total;
-        CURL* c = curl_easy_init();
+        CURL* c = curl_new();
         if (!c) { close(fd); snprintf(err, errcap, "curl init failed"); return -1; }
         curl_common(c, 0);
         curl_easy_setopt(c, CURLOPT_TIMEOUT, 0L);
@@ -2637,7 +2684,7 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
         CURLcode rc = curl_easy_perform(c);
         long status = d.status;
         curl_slist_free_all(headers);
-        curl_easy_cleanup(c);
+        curl_dispose(c);
         close(fd);
         if (j->cancel) { unlink(part); snprintf(err, errcap, "cancelled"); return -1; }
         if (j->paused) {
@@ -3053,16 +3100,24 @@ static cJSON* job_json_locked(job_t* j) {
 }
 
 /* ------------------------------------------------------------------ auto update
-   The service checks the GitHub releases feed for DoctorXGR/switch-store,
-   downloads a newer SwitchStore-PPSA99420-vX.zip and unpacks it into
-   /data/switchstore/update/stage/PPSA99420. The app notices state=ready in
-   /api/status, streams updater.elf to elfldr, and the updater swaps the
-   package in and relaunches the title. */
+   The service checks the GitHub releases feed for DoctorXGR/switch-store and
+   reports a newer release (with its release notes) to the app through
+   /api/status. Nothing is downloaded until the user confirms in the app:
+   POST /api/update/install downloads the SwitchStore-PPSA99420-vX.zip asset
+   and unpacks it into /data/switchstore/update/stage/PPSA99420. The app
+   notices state=ready in /api/status, streams updater.elf to elfldr, and the
+   updater swaps the package in and relaunches the title. */
+
+#define UPDATE_NOTES_MAX 8192
 
 static pthread_mutex_t g_upd_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_upd_state[24] = "idle";
 static char g_upd_version[64] = "";
 static char g_upd_message[200] = "";
+static char g_upd_notes[UPDATE_NOTES_MAX] = "";
+static char g_upd_asset_url[600] = "";
+static char g_upd_asset_name[200] = "";
+static double g_upd_asset_size = 0;
 static double g_upd_got = 0, g_upd_total = 0;
 static volatile int g_upd_running = 0;
 
@@ -3082,20 +3137,14 @@ static void update_set_progress(double got, double total) {
 }
 
 static void update_json_fields(cJSON* o) {
-    char st[24], ver[64], msg[200];
-    double got, total;
     pthread_mutex_lock(&g_upd_lock);
-    snprintf(st, sizeof st, "%s", g_upd_state);
-    snprintf(ver, sizeof ver, "%s", g_upd_version);
-    snprintf(msg, sizeof msg, "%s", g_upd_message);
-    got = g_upd_got;
-    total = g_upd_total;
+    cJSON_AddStringToObject(o, "state", g_upd_state);
+    cJSON_AddStringToObject(o, "version", g_upd_version);
+    cJSON_AddStringToObject(o, "message", g_upd_message);
+    cJSON_AddStringToObject(o, "notes", g_upd_notes);
+    cJSON_AddNumberToObject(o, "got", g_upd_got);
+    cJSON_AddNumberToObject(o, "total", g_upd_total);
     pthread_mutex_unlock(&g_upd_lock);
-    cJSON_AddStringToObject(o, "state", st);
-    cJSON_AddStringToObject(o, "version", ver);
-    cJSON_AddStringToObject(o, "message", msg);
-    cJSON_AddNumberToObject(o, "got", got);
-    cJSON_AddNumberToObject(o, "total", total);
     cJSON_AddStringToObject(o, "current", SVC_VERSION);
 }
 
@@ -3183,7 +3232,7 @@ static int update_http_get(const char* url, char** out, size_t* outlen, long* st
     *out = NULL;
     if (outlen) *outlen = 0;
     if (status) *status = 0;
-    CURL* c = curl_easy_init();
+    CURL* c = curl_new();
     if (!c) return -1;
     struct curl_blob blob = {(void*)orbit_ca_pem, orbit_ca_pem_len, CURL_BLOB_COPY};
     curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &blob);
@@ -3205,7 +3254,7 @@ static int update_http_get(const char* url, char** out, size_t* outlen, long* st
     m.data = malloc(16384);
     if (!m.data) {
         curl_slist_free_all(hdr);
-        curl_easy_cleanup(c);
+        curl_dispose(c);
         return -1;
     }
     m.cap = 16384;
@@ -3217,7 +3266,7 @@ static int update_http_get(const char* url, char** out, size_t* outlen, long* st
     long st = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
     curl_slist_free_all(hdr);
-    curl_easy_cleanup(c);
+    curl_dispose(c);
     if (status) *status = st;
     if (rc != CURLE_OK) {
         free(m.data);
@@ -3232,7 +3281,7 @@ static int update_download(const char* url, const char* path, long* out_status) 
     if (out_status) *out_status = 0;
     FILE* f = fopen(path, "wb");
     if (!f) return -1;
-    CURL* c = curl_easy_init();
+    CURL* c = curl_new();
     if (!c) {
         fclose(f);
         return -1;
@@ -3256,7 +3305,7 @@ static int update_download(const char* url, const char* path, long* out_status) 
     CURLcode rc = curl_easy_perform(c);
     long st = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
-    curl_easy_cleanup(c);
+    curl_dispose(c);
     fflush(f);
     fsync(fileno(f));
     fclose(f);
@@ -3284,14 +3333,20 @@ static int update_check_run(void) {
             update_cleanup_stage();
             ready_tag[0] = 0;
         } else {
+            char staged_notes[UPDATE_NOTES_MAX] = "";
+            if (update_read_small(UPDATE_DIR "/stage/notes.txt", staged_notes, sizeof staged_notes) != 0)
+                staged_notes[0] = 0;
+            pthread_mutex_lock(&g_upd_lock);
+            snprintf(g_upd_notes, sizeof g_upd_notes, "%s", staged_notes);
+            pthread_mutex_unlock(&g_upd_lock);
             slog("update: %s already staged", ready_tag);
-            update_set_state("ready", ready_tag, "Update staged, waiting to install");
+            update_set_state("ready", ready_tag, "Update ready to install");
             __sync_lock_release(&g_upd_running);
             return 0;
         }
     }
 
-    update_set_state("checking", "", "Checking for updates");
+    update_set_state("checking", NULL, "Checking for updates");
     char api[400];
     snprintf(api, sizeof api, "%s", UPDATE_API_URL);
     {
@@ -3330,9 +3385,12 @@ static int update_check_run(void) {
     }
 
     char tag[64] = "", asset_name[200] = "", asset_url[600] = "";
+    char notes[UPDATE_NOTES_MAX] = "";
     double asset_size = 0;
     const char* t = js(root, "tag_name");
     if (t) snprintf(tag, sizeof tag, "%s", t);
+    const char* release_body = js(root, "body");
+    if (release_body) snprintf(notes, sizeof notes, "%s", release_body);
     cJSON* assets = cJSON_GetObjectItemCaseSensitive(root, "assets");
     int na = (assets && cJSON_IsArray(assets)) ? cJSON_GetArraySize(assets) : 0;
     for (int i = 0; i < na; i++) {
@@ -3363,6 +3421,13 @@ static int update_check_run(void) {
     }
     if (update_ver_cmp(tag, SVC_VERSION) <= 0) {
         slog("update: latest is %s, running %s - up to date", tag, SVC_VERSION);
+        pthread_mutex_lock(&g_upd_lock);
+        g_upd_notes[0] = 0;
+        g_upd_asset_url[0] = 0;
+        g_upd_asset_name[0] = 0;
+        g_upd_asset_size = 0;
+        g_upd_got = g_upd_total = 0;
+        pthread_mutex_unlock(&g_upd_lock);
         update_set_state("uptodate", tag, "Up to date");
         __sync_lock_release(&g_upd_running);
         return 0;
@@ -3374,26 +3439,63 @@ static int update_check_run(void) {
         return -1;
     }
 
-    slog("update: %s available (running %s) - downloading %s", tag, SVC_VERSION, asset_name);
+    /* A newer release exists. Announce it with its release notes and wait for
+       the user to confirm in the app before downloading anything. */
+    slog("update: %s available (running %s) - %s (%s)", tag, SVC_VERSION, asset_name,
+         notes[0] ? "with release notes" : "no release notes");
+    pthread_mutex_lock(&g_upd_lock);
+    snprintf(g_upd_asset_url, sizeof g_upd_asset_url, "%s", asset_url);
+    snprintf(g_upd_asset_name, sizeof g_upd_asset_name, "%s", asset_name);
+    g_upd_asset_size = asset_size;
+    snprintf(g_upd_notes, sizeof g_upd_notes, "%s", notes);
+    g_upd_got = 0;
+    g_upd_total = asset_size;
+    pthread_mutex_unlock(&g_upd_lock);
+    update_set_state("available", tag, "Update available");
+    __sync_lock_release(&g_upd_running);
+    return 0;
+}
+
+/* Download + unpack the announced release after the user pressed Install. */
+static void* update_install_thread(void* arg) {
+    (void)arg;
+    char tag[64] = "", url[600] = "", name[200] = "", notes[UPDATE_NOTES_MAX] = "";
+    double size = 0;
+    pthread_mutex_lock(&g_upd_lock);
+    snprintf(tag, sizeof tag, "%s", g_upd_version);
+    snprintf(url, sizeof url, "%s", g_upd_asset_url);
+    snprintf(name, sizeof name, "%s", g_upd_asset_name);
+    snprintf(notes, sizeof notes, "%s", g_upd_notes);
+    size = g_upd_asset_size;
+    pthread_mutex_unlock(&g_upd_lock);
+    if (!url[0]) {
+        slog("update: install requested but no release is announced");
+        update_set_state("error", tag, "No update available to install");
+        __sync_lock_release(&g_upd_running);
+        return NULL;
+    }
+
+    slog("update: %s install confirmed by user - downloading %s", tag, name);
     update_set_state("downloading", tag, "Downloading update");
-    update_set_progress(0, asset_size);
+    update_set_progress(0, size);
     char part[420], zip[420];
     snprintf(part, sizeof part, "%s/latest.zip.part", UPDATE_DIR);
     snprintf(zip, sizeof zip, "%s/latest.zip", UPDATE_DIR);
     long dstatus = 0;
-    if (update_download(asset_url, part, &dstatus) != 0 || dstatus != 200) {
+    if (update_download(url, part, &dstatus) != 0 || dstatus != 200) {
         slog("update: download failed (HTTP %ld)", dstatus);
         unlink(part);
         update_set_state("error", tag, "Update download failed");
         __sync_lock_release(&g_upd_running);
-        return -1;
+        return NULL;
     }
     unlink(zip);
     if (rename(part, zip) != 0) {
+        slog("update: cannot move downloaded zip into place");
         unlink(part);
         update_set_state("error", tag, "Update download failed");
         __sync_lock_release(&g_upd_running);
-        return -1;
+        return NULL;
     }
     update_set_state("extracting", tag, "Unpacking update");
     update_rm_rf(UPDATE_DIR "/stage");
@@ -3404,7 +3506,7 @@ static int update_check_run(void) {
         update_cleanup_stage();
         update_set_state("error", tag, xerr[0] ? xerr : "Update unpack failed");
         __sync_lock_release(&g_upd_running);
-        return -1;
+        return NULL;
     }
     struct stat st;
     char p[500];
@@ -3417,7 +3519,7 @@ static int update_check_run(void) {
         update_cleanup_stage();
         update_set_state("error", tag, "Update package incomplete");
         __sync_lock_release(&g_upd_running);
-        return -1;
+        return NULL;
     }
     FILE* rf = fopen(UPDATE_DIR "/stage/ready", "w");
     if (!rf) {
@@ -3425,15 +3527,57 @@ static int update_check_run(void) {
         update_cleanup_stage();
         update_set_state("error", tag, "Update stage failed");
         __sync_lock_release(&g_upd_running);
-        return -1;
+        return NULL;
     }
     fprintf(rf, "%s\n", tag);
     fflush(rf);
+    fsync(fileno(rf));
     fclose(rf);
-    slog("update: %s staged (%s) - waiting for app to install", tag, asset_name);
-    update_set_state("ready", tag, "Update staged, waiting to install");
+    /* Keep the release notes next to the staged package so a restarted app /
+       service can still show them if the update is staged but not yet applied. */
+    FILE* nf = fopen(UPDATE_DIR "/stage/notes.txt", "w");
+    if (nf) {
+        fputs(notes, nf);
+        fflush(nf);
+        fsync(fileno(nf));
+        fclose(nf);
+    }
+    slog("update: %s staged (%s) - waiting for app to install", tag, name);
+    update_set_state("ready", tag, "Update ready to install");
     __sync_lock_release(&g_upd_running);
-    return 0;
+    return NULL;
+}
+
+static int update_trigger_install(void) {
+    /* 1 = accepted (download started, already running, or already staged),
+       0 = nothing announced to install */
+    char url[600] = "";
+    int ready = 0;
+    double size = 0;
+    pthread_mutex_lock(&g_upd_lock);
+    snprintf(url, sizeof url, "%s", g_upd_asset_url);
+    ready = !strcmp(g_upd_state, "ready");
+    size = g_upd_asset_size;
+    pthread_mutex_unlock(&g_upd_lock);
+    if (ready) return 1;
+    if (!url[0]) return 0;
+    if (__sync_lock_test_and_set(&g_upd_running, 1)) {
+        /* A periodic check or another install is already in flight. The app
+           retries when the state returns to "available". */
+        return 1;
+    }
+    /* Move the state right away so the app never mistakes a stale "error"
+       from a previous attempt for this one failing. */
+    update_set_state("downloading", NULL, "Downloading update");
+    update_set_progress(0, size);
+    pthread_t th;
+    if (pthread_create(&th, NULL, update_install_thread, NULL) != 0) {
+        update_set_state("error", NULL, "Could not start update download");
+        __sync_lock_release(&g_upd_running);
+        return 0;
+    }
+    pthread_detach(th);
+    return 1;
 }
 
 static void* update_oneshot_thread(void* arg) {
@@ -3540,6 +3684,17 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         cJSON_Delete(o);
         return;
     }
+    if (!strcmp(path, "/api/update/install") && !strcmp(method, "POST")) {
+        int accepted = update_trigger_install();
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "ok", accepted ? 1 : 0);
+        cJSON_AddBoolToObject(o, "started", accepted ? 1 : 0);
+        if (!accepted) cJSON_AddStringToObject(o, "error", "no update ready to install");
+        update_json_fields(o);
+        respond_json(fd, accepted ? 200 : 409, o);
+        cJSON_Delete(o);
+        return;
+    }
     if (!strcmp(path, "/api/jobs")) {
         cJSON* o = cJSON_CreateObject();
         cJSON* arr = cJSON_CreateArray();
@@ -3560,8 +3715,14 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         cJSON_AddBoolToObject(o, "ok", 1);
         respond_json(fd, 200, o);
         cJSON_Delete(o);
+#ifdef SWITCHD_INPROC
+        /* Inside the app process _exit() would kill the UI too. The title owns
+           the service lifetime here, so shutdown is acknowledged and ignored. */
+        slog("shutdown requested (in-process service stays with the app)");
+#else
         slog("shutdown requested");
         _exit(0);
+#endif
     }
     if (!strcmp(path, "/api/status")) {
         cJSON* o = cJSON_CreateObject();
@@ -3592,15 +3753,17 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         cJSON_AddNumberToObject(o, "freeBytes", g_free_bytes);
         cJSON_AddNumberToObject(o, "totalBytes", g_total_bytes);
         {
-            char ust[24], uver[64], umsg[200];
             pthread_mutex_lock(&g_upd_lock);
-            snprintf(ust, sizeof ust, "%s", g_upd_state);
-            snprintf(uver, sizeof uver, "%s", g_upd_version);
-            snprintf(umsg, sizeof umsg, "%s", g_upd_message);
+            int show_notes = !strcmp(g_upd_state, "available") || !strcmp(g_upd_state, "ready");
+            cJSON_AddStringToObject(o, "updateState", g_upd_state);
+            cJSON_AddStringToObject(o, "updateVersion", g_upd_version);
+            cJSON_AddStringToObject(o, "updateMessage", g_upd_message);
+            cJSON_AddNumberToObject(o, "updateGot", g_upd_got);
+            cJSON_AddNumberToObject(o, "updateTotal", g_upd_total);
+            /* Only ship the release notes while they are relevant (the status
+               poll runs every few seconds). */
+            cJSON_AddStringToObject(o, "updateNotes", show_notes ? g_upd_notes : "");
             pthread_mutex_unlock(&g_upd_lock);
-            cJSON_AddStringToObject(o, "updateState", ust);
-            cJSON_AddStringToObject(o, "updateVersion", uver);
-            cJSON_AddStringToObject(o, "updateMessage", umsg);
         }
         {
             int busy = 0;
@@ -3990,7 +4153,7 @@ static void* conn_thread(void* arg) {
 
 /* ------------------------------------------------------------------ main */
 
-int main(void) {
+int switchd_main(void) {
     signal(SIGPIPE, SIG_IGN);
     mkdir_p(DATA_ROOT);
     mkdir_p(COVERS_DIR);
@@ -4054,3 +4217,7 @@ int main(void) {
     }
     return 0;
 }
+
+#ifndef SWITCHD_INPROC
+int main(void) { return switchd_main(); }
+#endif

@@ -17,6 +17,60 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.9.0 changes
+
+- **Works on other consoles' setups.** Two assumptions only held on the dev
+  PS5 and are fixed:
+  - The bundled payloads are read from the title's own package first
+    (`/app0/switchd.elf`, `/app0/updater.elf`). `/data/homebrew/PPSA99420/...`
+    stays as a fallback. A normal title sandbox does not see `/data`; only
+    loaders that overlay it (e.g. ShadowMountPlus fakelib) do.
+  - App logs fall back to `/download0/switchstore/app.log` when
+    `/data/eglantineps5/switchstore.log` cannot be opened, so failures are
+    logged even in a sandboxed title. The UI shows the log actually in use.
+- **The service can now run inside the app — no `elfldr` required.**
+  `switchd` is compiled into `eboot.bin` (`-DSWITCHD_INPROC`) and started in a
+  thread as a fallback when no ELF loader answers (or a payload was sent but
+  never came up). It needs the title sandbox to see `/data` (ShadowMountPlus
+  fakelib /data overlay or equivalent), which is probed first; otherwise the
+  app keeps the payload path. `inproc=1` in `/data/switchstore.conf` forces the
+  in-process path for testing.
+  - `native/src/compat_svc.c` supplies the few libc pieces the service needs
+    that the title runtime lacks (`strcasestr`, `fnmatch`, `mkstemp`,
+    `getaddrinfo`/`gethostbyname`/`getnameinfo` via libSceNet's resolver,
+    `gmtime_r`/`timegm`, `pipe2`, `_setjmp/_longjmp`, ...).
+  - Title-runtime quirks handled for the in-process service: `statvfs` skipped
+    (free space stays unknown), `fcntl(F_SETFD)` no-op via `--wrap=fcntl`,
+    finished curl easy handles are parked/reset instead of torn down
+    (`curl_easy_cleanup` blocks in the title runtime), and `/api/shutdown`
+    does not `_exit` the app.
+- **Clearer failures.** Loader errors ("no ELF loader on port 9021 (enable ELF
+  Loader / elfldr in your HEN)") are kept on screen instead of being
+  overwritten by raw `connect failed (61)`; port 9020 is tried as a fallback;
+  failed curl transports are logged with the real error text to `service.log`.
+- **Self-update prompt with release notes.** The update thread no longer
+  downloads a newer release silently. `update_check_run()` reads `tag_name`
+  and the release `body` from `releases/latest` and only announces it:
+  `updateState=available`, `updateVersion`, plus `updateNotes`, `updateGot`
+  and `updateTotal` in `/api/status` (`notes` in `/api/update/status`).
+  `POST /api/update/install` starts the download + unpack into
+  `/data/switchstore/update/stage` and writes `stage/notes.txt` beside the
+  `ready` marker so the notes survive a service/app restart. The app shows a
+  modal prompt when it sees `available`/`ready` (version, wrapped scrollable
+  "What changed" notes, Download & install button). Cross confirms
+  (`POST /api/update/install`, or streams `updater.elf` if already staged),
+  the prompt shows download/unpack progress, and the app applies the staged
+  package once idle. Circle dismisses the prompt for that version. The app
+  requests a check once the service comes online so the prompt appears shortly
+  after opening.
+- **Bigger app heap** (384 MiB virtual reservation) so the embedded service
+  shares the title's heap comfortably.
+- Verified on console (firmware 13.60) for the base build: normal path
+  (`service started from /app0/switchd.elf`, payload 2.9.0 serving),
+  in-process path (boot, crawl, download + unpack of a test NSP into
+  `/data/eglantineps5/roms`), logs clean. The self-update prompt was added
+  afterwards: clean build verified, first console run pending.
+
 ## v2.8.0 changes
 
 - **Library tab lists the real files.** The app no longer scans
@@ -141,10 +195,14 @@ console and unpacks it into EglantinePS5's folders.
 
 - **Self-contained.** `switchd.elf` is built with libcurl + OpenSSL + libarchive
   + SQLite and runs as a PS5 payload. The SDL app starts it automatically by
-  streaming the ELF to the console's ELF loader (`elfldr`, port **9021** on
-  loopback) whenever the service isn't answering on **127.0.0.1:34279**.
-  nexHEN / etaHEN run `elfldr` as part of the normal jailbreak stack, so no PC
-  is used.
+  streaming the bundled ELF (`/app0/switchd.elf`, then `/data/...`) to the
+  console's ELF loader (`elfldr`, port **9021** on loopback; port 9020 is
+  tried as a fallback) whenever the service isn't answering on
+  **127.0.0.1:34279**. nexHEN / etaHEN run `elfldr` as part of the normal
+  jailbreak stack, so no PC is used. If no ELF loader answers, the app starts
+  the same service code embedded in the title (v2.9.0) — that fallback needs
+  `/data` writable from the title sandbox (ShadowMountPlus fakelib /data
+  overlay or equivalent).
 - **Catalogue on console.** WordPress REST crawl of five sources (romslab
   posts, dlarchive `roms`, nswitchroms/romsns/romsswitch posts): 100/page with
   covers via `_embed=wp:featuredmedia`, genre categories from each site's
@@ -276,12 +334,17 @@ src/browser_dialog.c  in-app PS5 WebBrowserDialog (legacy; never opened for
 src/net.c/.h        plain HTTP/1.1 over BSD sockets for the loopback service
 src/json.c/.h       tiny JSON parser
 src/compat.c        libiconv pass-through + keyboard/IME no-ops
-src/app_heap.c      128 MiB malloc space wrapper
+src/app_heap.c      384 MiB malloc space wrapper
 src/audio.c/.h      procedural chill soundtrack (SDL audio callback)
 src/fonts.h         embedded Segoe UI fonts
+src/compat_svc.c    libc shims for the embedded in-process service: strcasestr,
+                    fnmatch, mkstemp, getaddrinfo via libSceNet resolver,
+                    timegm/gmtime_r/localtime_r, pipe2, fcntl CLOEXEC wrapper, ...
 
 service/switchd.c   service: HTTP API, catalogue crawl, post parser, jobs,
-                    libcurl download, extraction orchestration, library
+                    libcurl download, extraction orchestration, library.
+                    Also compiled into the title (-DSWITCHD_INPROC, entry
+                    switchd_main()) as the no-elfldr fallback.
 service/extract.c   libarchive unpacker (only ROM files are written out)
 service/cookies.c   reads PS5 WebKit NKCookie.jar.db via sqlite3
 service/rwlock_shim.c  atomic pthread_rwlock replacement for OpenSSL 3.5.x
@@ -290,14 +353,20 @@ service/vendor/     cJSON, SQLite amalgamation, Mozilla CA bundle
 
 ## Notes / gotchas
 
-- `elfldr` on port 9021 must be running on the console (nexHEN / etaHEN does
-  this), or `switchd.elf` must already be running (any payload loader).
-  If it isn't, the app shows "Starting the store service…" and retries.
+- `elfldr` on port 9021 is the normal way to start the service (nexHEN / etaHEN
+  enable it by default: nexHEN Toolbox → Configuration → Services → `elfldr`).
+  If it is missing, v2.9.0 falls back to the embedded in-process service when
+  the sandbox can write `/data`; otherwise the app shows what is missing.
 - Service port is loopback **34279** on the console; it binds all interfaces so
   the API can be inspected from the LAN (`/api/status`, `/api/catalog`,
   `/api/job/<id>`, `/api/library`, `/api/shutdown`).
-- Log on the console: `/data/eglantineps5/switchstore.log` (app) and
-  `/data/switchstore/service.log` (service).
+- Logs: `/data/eglantineps5/switchstore.log` (app; falls back to
+  `/download0/switchstore/app.log` when `/data` is not visible in the title
+  sandbox) and `/data/switchstore/service.log` (service). The app shows the
+  active app-log path on the Starting screen; curl transport failures are
+  logged there with the real error text.
+- `/data/switchstore.conf` `inproc=1` forces the in-process service (dev
+  diagnostics); `autotest=<url>|file` stays as the old test hook.
 - Multiple downloads can run at once (v2.7.0). Each job owns its thread and
   `downloads/job<id>.part`; pause keeps the part file and resume continues with
   an HTTP Range request. Pause is rejected during unpacking (cancel still works).

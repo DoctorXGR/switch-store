@@ -27,6 +27,7 @@
 #include <arpa/inet.h>
 #include <time.h>
 #include <errno.h>
+#include <fcntl.h>
 
 #include "ui.h"
 #include "net.h"
@@ -34,14 +35,24 @@
 #include "browser_dialog.h"
 #include "audio.h"
 
-#define APP_VERSION "2.8.0"
+#define APP_VERSION "2.9.0"
 #define SERVICE_BASE "http://127.0.0.1:34279"
+/* The title's own package is mounted read-only at /app0 on every loader
+   (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is
+   only visible inside the sandbox when the loader mounts it (e.g.
+   ShadowMountPlus fakelib); keep those paths as fallbacks. */
+#define SERVICE_ELF_APP "/app0/switchd.elf"
 #define SERVICE_ELF_1 "/data/homebrew/PPSA99420/switchd.elf"
 #define SERVICE_ELF_2 "/data/switchstore/switchd.elf"
+#define UPDATER_ELF_APP "/app0/updater.elf"
 #define UPDATER_ELF_1 "/data/homebrew/PPSA99420/updater.elf"
 #define UPDATER_ELF_2 "/data/switchstore/updater.elf"
 #define CONF_FILE "/data/switchstore.conf"
+/* /download0 is the title's persistent writable mount even when the loader
+   gives the sandbox no /data. Log there when /data cannot be opened. */
 #define LOG_FILE "/data/eglantineps5/switchstore.log"
+#define LOG_FALLBACK_DIR "/download0/switchstore"
+#define LOG_FALLBACK_FILE LOG_FALLBACK_DIR "/app.log"
 #define EGL_ROOT "/data/eglantineps5"
 #define EGL_ROMS "/data/eglantineps5/roms"
 #define EGL_UPD "/data/eglantineps5/updates"
@@ -53,6 +64,12 @@
 #define CAT_PAGE_MAX 40
 #define MAX_OPTIONS 16
 #define COVER_CACHE 96
+
+/* self-update prompt */
+#define UPD_NOTES_MAX 8192
+#define UPD_LINES_MAX 160
+#define UPD_LINE_LEN 256
+#define UPD_VIS_LINES 13
 
 /* ------------------------------------------------------------------ colors
    Orbit Store-like palette: black layers, white type, tonal fields and
@@ -144,7 +161,7 @@ typedef struct { char name[200]; long long size; } egl_entry_t;
 
 typedef enum {
     J_NONE = 0, J_STATUS, J_CATS, J_CATALOG, J_COVER, J_DETAIL, J_START_DL, J_START_TEST, J_JOB, J_JOBS,
-    J_CANCEL, J_PAUSE, J_RESUME, J_OPENED, J_START_SVC, J_LIB, J_APPLY_UPD
+    J_CANCEL, J_PAUSE, J_RESUME, J_OPENED, J_START_SVC, J_LIB, J_APPLY_UPD, J_UPD_CHECK, J_UPD_INSTALL
 } jkind_t;
 
 typedef struct job {
@@ -165,6 +182,8 @@ typedef struct job {
     double s_free, s_total;
     char s_cerr[200];
     char s_upd_state[24], s_upd_version[64], s_upd_msg[200];
+    char s_upd_notes[UPD_NOTES_MAX];
+    double s_upd_got, s_upd_total;
     int s_busy_jobs;
 
     /* library listing from the service (authoritative /data/eglantineps5 scan) */
@@ -210,7 +229,12 @@ typedef struct {
     int status_fails;
     char conn_err[200];
     char svc_msg[200];
+    char svc_err[240];
     unsigned int last_status_try, last_svc_try;
+    unsigned int svc_sent_ms; /* when the payload was handed to the ELF loader */
+    int inproc_tried;
+    int inproc_started;
+    int force_inproc; /* /data/switchstore.conf: inproc=1 (diagnostics) */
 
     /* status */
     int catalog_count, crawling, crawl_page, crawl_pages, crawl_total, installed_count;
@@ -291,6 +315,19 @@ typedef struct {
     unsigned int upd_apply_last;
     int upd_apply_sent;
 
+    /* self-update prompt: release notes + explicit user confirmation */
+    char upd_notes[UPD_NOTES_MAX];
+    double upd_got, upd_total;
+    int upd_check_sent;
+    char upd_dismissed_version[64];
+    int upd_prompt_open, upd_prompt_mode; /* mode 0 = ask, 1 = installing */
+    char upd_prompt_version[64];
+    int upd_notes_scroll, upd_nlines;
+    char upd_lines[UPD_LINES_MAX][UPD_LINE_LEN];
+    unsigned char upd_line_head[UPD_LINES_MAX];
+    char upd_action_err[200];
+    int upd_consent, upd_install_sent, upd_install_pending, upd_install_seen_active;
+
     /* downloads window (all service jobs) */
     dl_item_t dl[12];
     int ndl;
@@ -336,6 +373,19 @@ static void sort_egl_entries(egl_entry_t* out, int n) {
 /* ------------------------------------------------------------------ logging */
 
 static SDL_SpinLock g_log_spin = 0;
+static char g_log_path[160] = ""; /* first writable log destination (under g_log_spin) */
+
+static int log_write_line(const char* path, const char* line) {
+    FILE* f = fopen(path, "a");
+    if (!f) return 0;
+    time_t t = time(NULL);
+    struct tm* tmv = localtime(&t);
+    if (tmv) fprintf(f, "[%02d:%02d:%02d] ", tmv->tm_hour, tmv->tm_min, tmv->tm_sec);
+    fputs(line, f);
+    fputc('\n', f);
+    fclose(f);
+    return 1;
+}
 
 void logmsg(const char* fmt, ...) {
     char line[1024];
@@ -345,17 +395,18 @@ void logmsg(const char* fmt, ...) {
     va_end(ap);
     if (n < 0) return;
     SDL_AtomicLock(&g_log_spin);
-    FILE* f = fopen(LOG_FILE, "a");
-    if (f) {
-        time_t t = time(NULL);
-        struct tm* tmv = localtime(&t);
-        if (tmv) fprintf(f, "[%02d:%02d:%02d] ", tmv->tm_hour, tmv->tm_min, tmv->tm_sec);
-        fputs(line, f);
-        fputc('\n', f);
-        fclose(f);
+    if (!g_log_path[0]) {
+        if (log_write_line(LOG_FILE, line)) snprintf(g_log_path, sizeof g_log_path, "%s", LOG_FILE);
+        else if (log_write_line(LOG_FALLBACK_FILE, line))
+            snprintf(g_log_path, sizeof g_log_path, "%s", LOG_FALLBACK_FILE);
+    } else if (!log_write_line(g_log_path, line)) {
+        const char* alt = !strcmp(g_log_path, LOG_FILE) ? LOG_FALLBACK_FILE : LOG_FILE;
+        if (log_write_line(alt, line)) snprintf(g_log_path, sizeof g_log_path, "%s", alt);
     }
     SDL_AtomicUnlock(&g_log_spin);
 }
+
+static const char* log_path(void) { return g_log_path[0] ? g_log_path : LOG_FILE; }
 
 /* ------------------------------------------------------------------ helpers */
 
@@ -434,6 +485,8 @@ static void load_conf(void) {
             } else {
                 snprintf(app.autotest_url, sizeof app.autotest_url, "%s", line + 9);
             }
+        } else if (!strncmp(line, "inproc=", 7)) {
+            app.force_inproc = atoi(line + 7) != 0;
         }
     }
     fclose(f);
@@ -449,45 +502,60 @@ static void drain_socket(int fd) {
 }
 
 static __attribute__((noinline)) int stream_file_to_loader(const char* path, char* err, size_t errcap) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) { snprintf(err, errcap, "socket failed"); return -1; }
-    struct timeval tv = {5, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(9021);
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(fd, (struct sockaddr*)&sa, sizeof sa) != 0) {
-        snprintf(err, errcap, "no ELF loader on port 9021 (jailbreak elfldr not running?)");
-        close(fd);
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size < 1000) {
+        snprintf(err, errcap, "payload file missing: %s", path);
         return -1;
     }
-    FILE* f = fopen(path, "rb");
-    if (!f) { snprintf(err, errcap, "service file missing: %s", path); close(fd); return -1; }
-    char* buf = malloc(65536);
-    if (!buf) { fclose(f); close(fd); snprintf(err, errcap, "out of memory"); return -1; }
-    size_t n;
-    int bad = 0;
-    while ((n = fread(buf, 1, 65536, f)) > 0) {
-        size_t off = 0;
-        while (off < n) {
-            ssize_t w = send(fd, buf + off, n - off, 0);
-            if (w <= 0) { bad = 1; break; }
-            off += (size_t)w;
+    char last[240] = {0};
+    /* 9021 is the standard elfldr port (nexHEN / etaHEN / ps5-payload-sdk);
+       9020 is the bootstrap loader some exploits leave listening. */
+    const int ports[2] = {9021, 9020};
+    for (int pi = 0; pi < 2; pi++) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) { snprintf(err, errcap, "socket failed (%d)", errno); return -1; }
+        struct timeval tv = {5, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons((unsigned short)ports[pi]);
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (connect(fd, (struct sockaddr*)&sa, sizeof sa) != 0) {
+            snprintf(last, sizeof last,
+                     "no ELF loader on port %d (enable ELF Loader / elfldr in your HEN)", ports[pi]);
+            close(fd);
+            continue;
         }
-        if (bad) break;
+        FILE* f = fopen(path, "rb");
+        if (!f) { snprintf(err, errcap, "cannot open payload: %s", path); close(fd); return -1; }
+        char* buf = malloc(65536);
+        if (!buf) { fclose(f); close(fd); snprintf(err, errcap, "out of memory"); return -1; }
+        size_t n;
+        int bad = 0;
+        while ((n = fread(buf, 1, 65536, f)) > 0) {
+            size_t off = 0;
+            while (off < n) {
+                ssize_t w = send(fd, buf + off, n - off, 0);
+                if (w <= 0) { bad = 1; break; }
+                off += (size_t)w;
+            }
+            if (bad) break;
+        }
+        free(buf);
+        fclose(f);
+        if (bad) { snprintf(err, errcap, "ELF loader stopped taking the payload"); close(fd); return -1; }
+        shutdown(fd, SHUT_WR);
+        drain_socket(fd);
+        close(fd);
+        return 0;
     }
-    free(buf);
-    fclose(f);
-    if (bad) { snprintf(err, errcap, "ELF loader stopped taking the service"); close(fd); return -1; }
-    shutdown(fd, SHUT_WR);
-    drain_socket(fd);
-    close(fd);
-    return 0;
+    snprintf(err, errcap, "%s", last[0] ? last
+             : "no ELF loader on port 9021 (enable ELF Loader / elfldr in your HEN)");
+    return -1;
 }
 
 static const char* job_state_of(int code) {
@@ -601,6 +669,9 @@ static int thread_main(void* arg) {
                 snprintf(j->s_upd_state, sizeof j->s_upd_state, "%s", jstr(jget(root, "updateState"), ""));
                 snprintf(j->s_upd_version, sizeof j->s_upd_version, "%s", jstr(jget(root, "updateVersion"), ""));
                 snprintf(j->s_upd_msg, sizeof j->s_upd_msg, "%s", jstr(jget(root, "updateMessage"), ""));
+                snprintf(j->s_upd_notes, sizeof j->s_upd_notes, "%s", jstr(jget(root, "updateNotes"), ""));
+                j->s_upd_got = jnum(jget(root, "updateGot"), 0);
+                j->s_upd_total = jnum(jget(root, "updateTotal"), 0);
                 json_free(root);
                 j->ok = 1;
             }
@@ -815,21 +886,24 @@ static int thread_main(void* arg) {
             if (!ok) snprintf(j->err, sizeof j->err, "service refused the %s", ep);
         }
     } else if (j->kind == J_START_SVC) {
-        char e[200] = {0};
-        const char* paths[2] = {SERVICE_ELF_1, SERVICE_ELF_2};
+        char e[240] = {0};
+        char last_err[240] = {0};
+        const char* paths[3] = {SERVICE_ELF_APP, SERVICE_ELF_1, SERVICE_ELF_2};
         int rc = -1;
-        for (int i = 0; i < 2 && rc != 0; i++) {
+        for (int i = 0; i < 3 && rc != 0; i++) {
             struct stat st;
             if (stat(paths[i], &st) != 0 || st.st_size < 1000) continue;
             rc = stream_file_to_loader(paths[i], e, sizeof e);
             if (rc == 0) snprintf(j->s1, sizeof j->s1, "%s", paths[i]);
+            else snprintf(last_err, sizeof last_err, "%s", e);
         }
         if (rc == 0) {
             j->ok = 1;
             /* give elfldr a moment to spawn and bind the service port */
             SDL_Delay(1200);
         } else {
-            snprintf(j->err, sizeof j->err, "%s", e[0] ? e : "could not start the service");
+            snprintf(j->err, sizeof j->err, "%s",
+                     last_err[0] ? last_err : "no bundled switchd.elf found (app0 / data)");
         }
     } else if (j->kind == J_LIB) {
         snprintf(url, sizeof url, "%s/api/library", SERVICE_BASE);
@@ -866,10 +940,10 @@ static int thread_main(void* arg) {
             }
         }
     } else if (j->kind == J_APPLY_UPD) {
-        char e[200] = {0};
-        const char* paths[2] = {UPDATER_ELF_1, UPDATER_ELF_2};
+        char e[240] = {0};
+        const char* paths[3] = {UPDATER_ELF_APP, UPDATER_ELF_1, UPDATER_ELF_2};
         int rc = -1;
-        for (int i = 0; i < 2 && rc != 0; i++) {
+        for (int i = 0; i < 3 && rc != 0; i++) {
             struct stat st;
             if (stat(paths[i], &st) != 0 || st.st_size < 1000) continue;
             rc = stream_file_to_loader(paths[i], e, sizeof e);
@@ -877,6 +951,31 @@ static int thread_main(void* arg) {
         }
         if (rc == 0) j->ok = 1;
         else snprintf(j->err, sizeof j->err, "%s", e[0] ? e : "cannot send updater to elfldr");
+    } else if (j->kind == J_UPD_CHECK) {
+        snprintf(url, sizeof url, "%s/api/update/check", SERVICE_BASE);
+        if (http_request("POST", url, NULL, "{}", &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
+        else {
+            j->ok = r.status == 200;
+            if (!j->ok) snprintf(j->err, sizeof j->err, "update check HTTP %d", r.status);
+            http_resp_free(&r);
+        }
+    } else if (j->kind == J_UPD_INSTALL) {
+        snprintf(url, sizeof url, "%s/api/update/install", SERVICE_BASE);
+        if (http_request("POST", url, NULL, "{}", &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
+        else {
+            int ok = r.status == 200;
+            if (r.body) {
+                jval* root = json_parse(r.body);
+                if (root) {
+                    ok = jbool(jget(root, "ok"), ok);
+                    if (!ok) snprintf(j->err, sizeof j->err, "%s", jstr(jget(root, "error"), "service refused the update install"));
+                    json_free(root);
+                }
+            }
+            http_resp_free(&r);
+            j->ok = ok;
+            if (!ok && !j->err[0]) snprintf(j->err, sizeof j->err, "service refused the update install");
+        }
     }
     __sync_synchronize();
     j->done = 1;
@@ -1282,6 +1381,24 @@ static void request_apply_update(void) {
     start_job(j);
 }
 
+static int request_update_check(void) {
+    if (g_job) return 0;
+    job_t* j = calloc(1, sizeof(job_t));
+    if (!j) return 0;
+    j->kind = J_UPD_CHECK;
+    if (!start_job(j)) return 0;
+    return 1;
+}
+
+static void request_update_install(void) {
+    if (g_job || app.upd_install_pending) return;
+    job_t* j = calloc(1, sizeof(job_t));
+    if (!j) return;
+    j->kind = J_UPD_INSTALL;
+    app.upd_install_pending = 1;
+    if (!start_job(j)) app.upd_install_pending = 0;
+}
+
 static void request_start_service(void) {
     if (g_job) return;
     job_t* j = calloc(1, sizeof(job_t));
@@ -1289,6 +1406,125 @@ static void request_start_service(void) {
     j->kind = J_START_SVC;
     app.last_svc_try = SDL_GetTicks();
     start_job(j);
+}
+
+/* In-process service fallback.
+   The console-side service is normally a separate payload started through the
+   jailbreak's ELF loader (elfldr, port 9021). When no loader answers, the same
+   switchd code is compiled into this title and run here instead. It needs the
+   title sandbox to see /data (e.g. ShadowMountPlus's fakelib /data overlay),
+   which is verified before starting the thread. */
+extern int switchd_main(void);
+
+static int inproc_svc_thread(void* arg) {
+    (void)arg;
+    switchd_main();
+    return 0;
+}
+
+static int data_dir_writable_for_service(void) {
+    mkdir("/data/switchstore", 0777);
+    int fd = open("/data/switchstore/.inproc_probe", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return 0;
+    close(fd);
+    unlink("/data/switchstore/.inproc_probe");
+    return 1;
+}
+
+static void try_start_inproc_service(void) {
+    if (app.inproc_tried) return;
+    app.inproc_tried = 1;
+    if (!data_dir_writable_for_service()) {
+        logmsg("in-process service skipped: /data is not writable from the app sandbox");
+        return;
+    }
+    SDL_Thread* th = SDL_CreateThreadWithStackSize(inproc_svc_thread, "switchd", 1024 * 1024, NULL);
+    if (!th) { logmsg("in-process service thread failed"); return; }
+    SDL_DetachThread(th);
+    app.inproc_started = 1;
+    logmsg("in-process service starting");
+}
+
+/* ------------------------------------------------------------------ update notes */
+
+/* Break the GitHub release notes into pre-wrapped display lines so the prompt
+   can scroll them without re-measuring text every frame. Light markdown
+   (headings, bold/italic stars, inline code ticks) is stripped. */
+static void upd_build_lines(void) {
+    app.upd_nlines = 0;
+    app.upd_notes_scroll = 0;
+    const int maxw = 1120;
+    const char* p = app.upd_notes;
+    while (*p && app.upd_nlines < UPD_LINES_MAX) {
+        const char* e = p;
+        while (*e && *e != '\n' && *e != '\r') e++;
+        char raw[UPD_LINE_LEN];
+        size_t rn = (size_t)(e - p);
+        if (rn >= sizeof raw) rn = sizeof raw - 1;
+        memcpy(raw, p, rn);
+        raw[rn] = 0;
+        p = e;
+        while (*p == '\n' || *p == '\r') p++;
+
+        char clean[UPD_LINE_LEN];
+        size_t cn = 0;
+        int head = 0;
+        const char* s = raw;
+        while (*s == ' ' || *s == '\t') s++;
+        if (*s == '#') {
+            head = 1;
+            while (*s == '#') s++;
+            while (*s == ' ') s++;
+        }
+        for (; *s && cn + 1 < sizeof clean; s++) {
+            char c = *s;
+            if (c == '*' || c == '`') continue;
+            if (c == '\t') c = ' ';
+            clean[cn++] = c;
+        }
+        while (cn > 0 && (clean[cn - 1] == ' ' || clean[cn - 1] == '\t')) cn--;
+        clean[cn] = 0;
+
+        int style = head ? F_MED : F_SM;
+        if (!clean[0]) {
+            if (app.upd_nlines > 0 && app.upd_lines[app.upd_nlines - 1][0]) {
+                app.upd_lines[app.upd_nlines][0] = 0;
+                app.upd_line_head[app.upd_nlines] = 0;
+                app.upd_nlines++;
+            }
+            continue;
+        }
+        const char* w = clean;
+        while (*w && app.upd_nlines < UPD_LINES_MAX) {
+            char line[UPD_LINE_LEN];
+            size_t ln = 0;
+            line[0] = 0;
+            while (*w) {
+                while (*w == ' ') w++;
+                if (!*w) break;
+                const char* we = w;
+                while (*we && *we != ' ') we++;
+                size_t wl = (size_t)(we - w);
+                if (ln + wl + 2 >= sizeof line) break;
+                char cand[UPD_LINE_LEN];
+                size_t cl = ln;
+                if (cl) memcpy(cand, line, cl);
+                if (cl) cand[cl++] = ' ';
+                memcpy(cand + cl, w, wl);
+                cl += wl;
+                cand[cl] = 0;
+                if (ln > 0 && ui_text_w(style, cand) > maxw) break;
+                memcpy(line, cand, cl + 1);
+                ln = cl;
+                w = we;
+                while (*w == ' ') w++;
+            }
+            if (ln == 0) break;
+            snprintf(app.upd_lines[app.upd_nlines], UPD_LINE_LEN, "%s", line);
+            app.upd_line_head[app.upd_nlines] = (unsigned char)(head ? 1 : 0);
+            app.upd_nlines++;
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ consume */
@@ -1304,6 +1540,8 @@ static void consume_job(job_t* j) {
             app.online = 1;
             app.status_fails = 0;
             app.conn_err[0] = 0;
+            app.svc_err[0] = 0;
+            app.svc_sent_ms = 0;
             int prev_catalog_count = app.catalog_count;
             app.catalog_count = j->s_catalog;
             app.crawling = j->s_crawling;
@@ -1318,6 +1556,40 @@ static void consume_job(job_t* j) {
             snprintf(app.upd_state, sizeof app.upd_state, "%s", j->s_upd_state);
             snprintf(app.upd_version, sizeof app.upd_version, "%s", j->s_upd_version);
             snprintf(app.upd_msg, sizeof app.upd_msg, "%s", j->s_upd_msg);
+            app.upd_got = j->s_upd_got;
+            app.upd_total = j->s_upd_total;
+            if (j->s_upd_notes[0]) snprintf(app.upd_notes, sizeof app.upd_notes, "%s", j->s_upd_notes);
+
+            if (app.upd_consent && (!strcmp(app.upd_state, "downloading") ||
+                                    !strcmp(app.upd_state, "extracting") ||
+                                    !strcmp(app.upd_state, "ready")))
+                app.upd_install_seen_active = 1;
+            /* an install the user confirmed failed -> show the prompt again with the reason */
+            if (app.upd_consent && !strcmp(app.upd_state, "error") &&
+                (app.upd_install_sent || app.upd_install_seen_active)) {
+                app.upd_consent = 0;
+                app.upd_install_sent = 0;
+                app.upd_install_seen_active = 0;
+                app.upd_prompt_mode = 0;
+                app.upd_prompt_open = 1;
+                snprintf(app.upd_action_err, sizeof app.upd_action_err, "%s",
+                         app.upd_msg[0] ? app.upd_msg : "Update failed");
+                logmsg("update: install failed: %s", app.upd_action_err);
+            }
+
+            /* a newer release is announced (or already staged): ask the user once per version */
+            if ((!strcmp(app.upd_state, "available") || !strcmp(app.upd_state, "ready")) &&
+                app.upd_version[0] && strcmp(app.upd_version, app.upd_dismissed_version) != 0 &&
+                !app.upd_prompt_open && !app.upd_consent) {
+                snprintf(app.upd_prompt_version, sizeof app.upd_prompt_version, "%s", app.upd_version);
+                app.upd_prompt_mode = 0;
+                app.upd_prompt_open = 1;
+                app.upd_action_err[0] = 0;
+                app.upd_install_seen_active = 0;
+                upd_build_lines();
+                logmsg("update: prompt shown for %s (%s) notes=%d lines", app.upd_version, app.upd_state,
+                       app.upd_nlines);
+            }
             /* New games became playable (verification / crawl added games):
                refresh sidebar counts and the grid quickly so they show up as
                the console verifies them instead of after a long wait. */
@@ -1346,10 +1618,14 @@ static void consume_job(job_t* j) {
     } else if (j->kind == J_START_SVC) {
         if (j->ok) {
             snprintf(app.svc_msg, sizeof app.svc_msg, "Service sent to the console's ELF loader");
+            app.svc_sent_ms = SDL_GetTicks();
+            app.svc_err[0] = 0;
             logmsg("service started from %s", j->s1);
         } else {
+            snprintf(app.svc_err, sizeof app.svc_err, "%s", j->err);
             snprintf(app.conn_err, sizeof app.conn_err, "%s", j->err);
             logmsg("service start failed: %s", j->err);
+            try_start_inproc_service();
         }
     } else if (j->kind == J_CATS) {
         if (j->ok) {
@@ -1560,7 +1836,32 @@ static void consume_job(job_t* j) {
             app.upd_apply_sent = 1;
             logmsg("update: updater sent to elfldr from %s - the app will restart", j->s1);
         } else {
+            app.upd_consent = 0;
+            app.upd_prompt_mode = 0;
+            app.upd_prompt_open = 1;
+            snprintf(app.upd_action_err, sizeof app.upd_action_err, "%s",
+                     j->err[0] ? j->err : "cannot send updater to elfldr");
+            app.upd_install_sent = 0;
+            app.upd_install_seen_active = 0;
             logmsg("update: could not start updater: %s", j->err);
+        }
+    } else if (j->kind == J_UPD_CHECK) {
+        if (j->ok) logmsg("update: check requested");
+        else logmsg("update: check request failed: %s", j->err);
+    } else if (j->kind == J_UPD_INSTALL) {
+        app.upd_install_pending = 0;
+        if (j->ok) {
+            app.upd_install_sent = 1;
+            logmsg("update: install requested for %s", app.upd_prompt_version);
+        } else {
+            app.upd_consent = 0;
+            app.upd_install_sent = 0;
+            app.upd_install_seen_active = 0;
+            app.upd_prompt_mode = 0;
+            app.upd_prompt_open = 1;
+            snprintf(app.upd_action_err, sizeof app.upd_action_err, "%s",
+                     j->err[0] ? j->err : "install request failed");
+            logmsg("update: install request failed: %s", j->err);
         }
     }
 }
@@ -1944,6 +2245,8 @@ static void draw_topbar(void) {
             snprintf(usuf, sizeof usuf, "  ·  downloading update %s", app.upd_version);
         else if (!strcmp(app.upd_state, "extracting") && app.upd_version[0])
             snprintf(usuf, sizeof usuf, "  ·  unpacking update %s", app.upd_version);
+        else if (!strcmp(app.upd_state, "available") && app.upd_version[0])
+            snprintf(usuf, sizeof usuf, "  ·  update %s available", app.upd_version);
         else if (!strcmp(app.upd_state, "checking"))
             snprintf(usuf, sizeof usuf, "  ·  checking for updates");
         if (usuf[0]) strncat(l2, usuf, sizeof l2 - strlen(l2) - 1);
@@ -2043,11 +2346,23 @@ static void draw_service_starting(void) {
         uint32_t col = ((uint32_t)alpha << 24) | 0xFFFFFFu;
         ui_circle(px, py, 3.6f, col);
     }
-    ui_text_center(F_H1, 960, 408, "Starting the store service", C_TEXT);
-    ui_text_center(F_SM, 960, 482, "The console-side service is launched automatically through elfldr.", C_TEXT2);
-    if (app.svc_msg[0]) ui_text_center(F_SMALL, 960, 528, app.svc_msg, C_GREEN);
-    if (app.conn_err[0]) ui_text_center(F_SMALL, 960, 560, app.conn_err, C_TEXT3);
-    ui_text_center(F_SMALL, 960, 640, "log: /data/switchstore/service.log", C_MUTED);
+    ui_text_center(F_H1, 960, 408, app.inproc_started ? "Starting the store service on this console" : "Starting the store service", C_TEXT);
+    if (app.svc_err[0]) {
+        ui_text_center(F_SM, 960, 482, app.svc_err, C_AMBER);
+        ui_text_center(F_SMALL, 960, 518,
+                       "nexHEN/etaHEN: keep ELF Loader (elfldr, port 9021) enabled, or add switchd.elf to autoload.",
+                       C_TEXT3);
+    } else {
+        ui_text_center(F_SM, 960, 482, "The console-side service is launched automatically on this console.", C_TEXT2);
+    }
+    if (app.svc_msg[0]) ui_text_center(F_SMALL, 960, app.svc_err[0] ? 550 : 528, app.svc_msg, C_GREEN);
+    if (app.conn_err[0] && strcmp(app.conn_err, app.svc_err) != 0)
+        ui_text_center(F_SMALL, 960, app.svc_err[0] ? 578 : 560, app.conn_err, C_TEXT3);
+    {
+        char lb[420];
+        snprintf(lb, sizeof lb, "app log: %s  ·  service log: /data/switchstore/service.log", log_path());
+        ui_text_center(F_SMALL, 960, 640, lb, C_MUTED);
+    }
     hint_t hints[] = {
         {BTN_CROSS, BTN_NONE, "Retry"},
         {BTN_OPTIONS, BTN_NONE, "Library"},
@@ -2623,7 +2938,8 @@ static void draw_library(void) {
                  app.upd_version[0] ? app.upd_version : "update");
         ui_text(F_SM, 102, 214, up, C_GREEN);
     } else if (!strcmp(app.upd_state, "ready") || !strcmp(app.upd_state, "downloading") ||
-               !strcmp(app.upd_state, "extracting") || !strcmp(app.upd_state, "checking")) {
+               !strcmp(app.upd_state, "extracting") || !strcmp(app.upd_state, "checking") ||
+               !strcmp(app.upd_state, "available")) {
         char up[220];
         if (app.upd_version[0])
             snprintf(up, sizeof up, "Auto-update  ·  %s  ·  %s",
@@ -2669,6 +2985,174 @@ static void draw_library(void) {
         {BTN_SQUARE, BTN_NONE, "Downloads"},
     };
     draw_hints(hints, 3);
+}
+
+/* ------------------------------------------------------------------ update prompt */
+
+static void draw_update_prompt(void) {
+    ui_rect(0, 0, 1920, 1080, 0xCC050506u);
+    const int px = 300, py = 118, pw = 1320, ph = 840;
+    ui_round_rect_grad(px, py, pw, ph, 28, 0xFF1E1E23u, 0xFF0F0F12u);
+    ui_round_rect_outline(px, py, pw, ph, 28, 1, 0x38FFFFFFu);
+    const int ix = px + 64, iw = pw - 128;
+
+    ui_text(F_TINY, ix, py + 40, "SOFTWARE UPDATE", C_RED2);
+    char vtag[96];
+    snprintf(vtag, sizeof vtag, "%s",
+             app.upd_prompt_version[0] ? app.upd_prompt_version : app.upd_version);
+    if (!vtag[0]) snprintf(vtag, sizeof vtag, "new version");
+    {
+        int vw = ui_text_w(F_MED, vtag) + 44;
+        int vx = px + pw - 64 - vw, vy = py + 56;
+        ui_round_rect(vx, vy, vw, 44, 22, 0x1FFFFFFFu);
+        ui_round_rect_outline(vx, vy, vw, 44, 22, 1, 0x38FFFFFFu);
+        ui_text(F_MED, vx + 22, vy + (44 - ui_text_h(F_MED)) / 2 - 1, vtag, C_TEXT);
+    }
+
+    int ready = !strcmp(app.upd_state, "ready");
+
+    if (app.upd_prompt_mode == 0) {
+        const char* title = ready ? "Update ready to install" : "Update available";
+        if (app.upd_action_err[0] && !ready) title = "Update failed";
+        ui_text(F_H1, ix, py + 64, title, C_TEXT);
+
+        char sub[240];
+        if (ready)
+            snprintf(sub, sizeof sub, "You are on v%s  ·  %s is downloaded and waiting to be installed",
+                     APP_VERSION, vtag);
+        else
+            snprintf(sub, sizeof sub, "You are on v%s  ·  %s is available from GitHub", APP_VERSION, vtag);
+        ui_text_clip(F_SM, ix, py + 134, iw, sub, C_TEXT3);
+        ui_rect(ix, py + 176, iw, 1, C_LINE2);
+
+        ui_text(F_TINY, ix, py + 196, "WHAT CHANGED", C_TEXT3);
+        const int ny = py + 232, line_h = 34;
+        int maxs = app.upd_nlines - UPD_VIS_LINES;
+        if (maxs < 0) maxs = 0;
+        int top = app.upd_notes_scroll;
+        if (top > maxs) top = maxs;
+        if (top < 0) top = 0;
+        if (app.upd_nlines == 0) {
+            ui_text(F_SM, ix, ny, "No release notes were published for this update.", C_TEXT3);
+        } else {
+            for (int i = 0; i < UPD_VIS_LINES && top + i < app.upd_nlines; i++) {
+                const char* ln = app.upd_lines[top + i];
+                if (!ln || !ln[0]) continue;
+                int head = app.upd_line_head[top + i] ? 1 : 0;
+                ui_text_clip(head ? F_MED : F_SM, ix, ny + i * line_h, iw - 26, ln,
+                             head ? C_TEXT : C_TEXT2);
+            }
+            if (maxs > 0) {
+                const int sbx = px + pw - 44;
+                ui_round_rect(sbx, ny, 6, UPD_VIS_LINES * line_h, 3, 0x1AFFFFFFu);
+                int thumb = (UPD_VIS_LINES * line_h) * UPD_VIS_LINES / app.upd_nlines;
+                if (thumb < 34) thumb = 34;
+                int ty = ny + ((UPD_VIS_LINES * line_h) - thumb) * top / maxs;
+                ui_round_rect(sbx, ty, 6, thumb, 3, 0xB8FFFFFFu);
+            }
+        }
+        if (app.upd_action_err[0])
+            ui_text_clip(F_SM, ix, py + ph - 146, iw, app.upd_action_err, C_AMBER);
+        if (maxs > 0)
+            ui_text(F_SMALL, ix, py + ph - 62, "D-pad Up / Down scrolls the release notes", C_TEXT3);
+        else if (ready)
+            ui_text(F_SMALL, ix, py + ph - 62, "The console will restart into the new version", C_TEXT3);
+
+        /* prominent in-panel install button */
+        {
+            const char* lbl = ready ? "Install update" : "Download & install";
+            int bw = ui_text_w(F_MED, lbl) + 72;
+            if (bw < 260) bw = 260;
+            const int bh = 56;
+            int bx = px + pw - 64 - bw, by = py + ph - 106;
+            ui_round_rect(bx, by, bw, bh, 28, C_WHITE);
+            draw_glyph(BTN_CROSS, (float)(bx + 20), (float)(by + bh / 2), 30.0f);
+            ui_text(F_MED, bx + 58, by + (bh - ui_text_h(F_MED)) / 2 - 1, lbl, C_DARK);
+        }
+
+        hint_t hints[4];
+        int nh = 0;
+        hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, ready ? "Install update" : "Download & install"};
+        hints[nh++] = (hint_t){BTN_CIRCLE, BTN_NONE, "Later"};
+        if (maxs > 0) hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Scroll"};
+        draw_hints(hints, nh);
+        return;
+    }
+
+    /* ---- mode 1: installing ---- */
+    const char* state = app.upd_state;
+    const char* title = "Preparing update";
+    if (app.upd_apply_sent) title = "Installing update";
+    else if (!strcmp(state, "downloading")) title = "Downloading update";
+    else if (!strcmp(state, "extracting")) title = "Unpacking update";
+    else if (ready) title = "Installing update";
+    ui_text(F_H1, ix, py + 64, title, C_TEXT);
+
+    char sub[260];
+    if (app.upd_apply_sent)
+        snprintf(sub, sizeof sub, "%s is installing  ·  Switch Store will restart in a moment", vtag);
+    else if (ready)
+        snprintf(sub, sizeof sub, "%s is downloaded  ·  waiting for active downloads to finish, then installing", vtag);
+    else if (!strcmp(state, "extracting"))
+        snprintf(sub, sizeof sub, "Unpacking %s  ·  the app will restart automatically", vtag);
+    else if (!strcmp(state, "downloading"))
+        snprintf(sub, sizeof sub, "Fetching %s from GitHub  ·  the app will restart automatically", vtag);
+    else if (!strcmp(state, "error"))
+        snprintf(sub, sizeof sub, "%s could not be installed", vtag);
+    else
+        snprintf(sub, sizeof sub, "Starting the %s download…", vtag);
+    ui_text_clip(F_SM, ix, py + 134, iw, sub, C_TEXT3);
+    ui_rect(ix, py + 176, iw, 1, C_LINE2);
+
+    const int bx = ix, bw = iw, by = py + 300;
+    if (!strcmp(state, "error")) {
+        ui_text_wrap(F_SM, bx, by, bw, 4,
+                     app.upd_action_err[0] ? app.upd_action_err
+                                           : (app.upd_msg[0] ? app.upd_msg : "The update could not be completed."),
+                     C_AMBER);
+    } else {
+        double frac = 0.0;
+        uint32_t col = C_WHITE;
+        int pct = -1;
+        if (app.upd_apply_sent || ready) {
+            frac = 1.0;
+            col = C_GREEN;
+            pct = 100;
+        } else if (!strcmp(state, "downloading")) {
+            if (app.upd_total > 0) frac = app.upd_got / app.upd_total;
+            if (frac < 0) frac = 0;
+            if (frac > 1) frac = 1;
+            pct = (int)(frac * 100.0 + 0.5);
+        } else if (!strcmp(state, "extracting")) {
+            frac = 0.2 + 0.6 * (0.5 + 0.5 * sin(now_sec() * 2.4));
+            col = C_AMBER;
+        }
+        draw_progress_pill(bx, by, bw, 16, frac, col);
+        char line[160];
+        if (!strcmp(state, "downloading") && app.upd_total > 0) {
+            char a[32], b[32];
+            fmt_bytes(app.upd_got, a, sizeof a);
+            fmt_bytes(app.upd_total, b, sizeof b);
+            snprintf(line, sizeof line, "%s / %s  ·  %d%%", a, b, pct);
+        } else if (app.upd_apply_sent) {
+            snprintf(line, sizeof line, "Launching the updater…");
+        } else if (ready) {
+            snprintf(line, sizeof line, "Ready to install — waiting for downloads to finish");
+        } else if (!strcmp(state, "extracting")) {
+            snprintf(line, sizeof line, "Unpacking the update package…");
+        } else if (!strcmp(state, "downloading")) {
+            snprintf(line, sizeof line, "%d%%", pct < 0 ? 0 : pct);
+        } else {
+            snprintf(line, sizeof line, "Starting download…");
+        }
+        ui_text(F_SM, bx, by + 36, line, C_TEXT2);
+    }
+
+    hint_t hints[2];
+    int nh = 0;
+    if (!strcmp(state, "error")) hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Back"};
+    if (!app.upd_apply_sent && !ready) hints[nh++] = (hint_t){BTN_CIRCLE, BTN_NONE, "Hide"};
+    draw_hints(hints, nh);
 }
 
 /* ------------------------------------------------------------------ downloads screen */
@@ -3083,6 +3567,73 @@ static void handle_library_input(void) {
     if (g_hits[PB_B] || g_hits[PB_START] || g_hits[PB_A]) app.screen = SCR_CATALOG;
 }
 
+/* Self-update prompt: Cross confirms the install, Circle (or Start) skips it
+   for this version, D-pad Up/Down scrolls the release notes. */
+static void handle_update_prompt_input(void) {
+    if (app.upd_prompt_mode == 1) {
+        if (!strcmp(app.upd_state, "error")) {
+            /* the install attempt failed before the app could react in J_STATUS */
+            if (g_hits[PB_A]) {
+                app.upd_consent = 0;
+                app.upd_install_sent = 0;
+                app.upd_install_seen_active = 0;
+                app.upd_prompt_mode = 0;
+                snprintf(app.upd_action_err, sizeof app.upd_action_err, "%s",
+                         app.upd_msg[0] ? app.upd_msg : "Update failed");
+            } else if (g_hits[PB_B] || g_hits[PB_START]) {
+                app.upd_prompt_open = 0;
+                app.upd_consent = 0;
+                app.upd_install_sent = 0;
+                app.upd_install_seen_active = 0;
+                app.upd_prompt_mode = 0;
+            }
+            return;
+        }
+        if (g_hits[PB_B] || g_hits[PB_START]) {
+            app.upd_prompt_open = 0;
+            logmsg("update: install overlay hidden (install continues)");
+        }
+        return;
+    }
+    int maxs = app.upd_nlines - UPD_VIS_LINES;
+    if (maxs < 0) maxs = 0;
+    if (g_hits[PB_DOWN] && app.upd_notes_scroll < maxs) app.upd_notes_scroll++;
+    if (g_hits[PB_UP] && app.upd_notes_scroll > 0) app.upd_notes_scroll--;
+    if (g_hits[PB_R2]) {
+        app.upd_notes_scroll += UPD_VIS_LINES;
+        if (app.upd_notes_scroll > maxs) app.upd_notes_scroll = maxs;
+    }
+    if (g_hits[PB_L2]) {
+        app.upd_notes_scroll -= UPD_VIS_LINES;
+        if (app.upd_notes_scroll < 0) app.upd_notes_scroll = 0;
+    }
+    if (g_hits[PB_B] || g_hits[PB_START]) {
+        snprintf(app.upd_dismissed_version, sizeof app.upd_dismissed_version, "%s",
+                 app.upd_prompt_version[0] ? app.upd_prompt_version : app.upd_version);
+        app.upd_prompt_open = 0;
+        logmsg("update: prompt dismissed for %s", app.upd_dismissed_version);
+        return;
+    }
+    if (g_hits[PB_A]) {
+        if (!app.online) {
+            logmsg("update: install ignored, service offline");
+            return;
+        }
+        app.upd_action_err[0] = 0;
+        app.upd_install_seen_active = 0;
+        if (!strcmp(app.upd_state, "ready")) {
+            app.upd_consent = 1;
+            app.upd_prompt_mode = 1;
+            logmsg("update: user confirmed install of staged %s", app.upd_prompt_version);
+        } else {
+            app.upd_consent = 1;
+            app.upd_install_sent = 0;
+            app.upd_prompt_mode = 1;
+            logmsg("update: user confirmed download+install of %s", app.upd_prompt_version);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ dialog + polling orchestration */
 
 static void update_download_flow(void) {
@@ -3198,10 +3749,13 @@ int main(void) {
     mkdir_p_simple(EGL_ROMS);
     mkdir_p_simple(EGL_UPD);
     mkdir_p_simple("/data/switchstore");
+    mkdir_p_simple(LOG_FALLBACK_DIR);
     {
         char old[256];
         snprintf(old, sizeof old, "%s.old", LOG_FILE);
         rename(LOG_FILE, old);
+        snprintf(old, sizeof old, "%s.old", LOG_FALLBACK_FILE);
+        rename(LOG_FALLBACK_FILE, old);
     }
     logmsg("Switch Store %s booting", APP_VERSION);
     memset(&app, 0, sizeof app);
@@ -3245,17 +3799,35 @@ int main(void) {
             dispatch_job_ctl(k, id);
         }
 
+        /* ---- check GitHub once as soon as the service is online (on app open) ---- */
+        if (app.online && !app.upd_check_sent && !g_job) {
+            if (request_update_check()) app.upd_check_sent = 1;
+        }
+
         /* ---- service heartbeat + auto start ---- */
         if (!g_job) {
-            if (now - last_status_ms > (app.online ? 4000 : 2200)) {
+            int upd_polling = app.upd_prompt_mode == 1 || !strcmp(app.upd_state, "checking") ||
+                              !strcmp(app.upd_state, "downloading") || !strcmp(app.upd_state, "extracting");
+            unsigned int status_interval = upd_polling ? 700u : (app.online ? 4000u : 2200u);
+            if (now - last_status_ms > status_interval) {
                 last_status_ms = now;
                 request_status();
             }
         }
         /* if the service is down, push the bundled service to elfldr */
-        if (!g_job && app.online == 0 && app.status_fails >= 1 &&
+        if (!g_job && app.online == 0 && app.status_fails >= 1 && !app.force_inproc &&
+            !app.inproc_started && !app.inproc_tried &&
             (app.last_svc_try == 0 || now - app.last_svc_try > 6000)) {
             request_start_service();
+        }
+        /* diagnostics hook: /data/switchstore.conf "inproc=1" runs the bundled
+           service in-process instead of using elfldr */
+        if (app.force_inproc && !app.inproc_tried) try_start_inproc_service();
+        /* the loader took the payload but no service came up: fall back to the
+           in-process copy (only when /data is writable from the sandbox) */
+        if (!g_job && app.online == 0 && !app.inproc_tried && app.svc_sent_ms &&
+            (unsigned int)(now - app.svc_sent_ms) > 10000) {
+            try_start_inproc_service();
         }
 
         /* ---- first data loads ---- */
@@ -3316,15 +3888,29 @@ int main(void) {
             if (due) request_library();
         }
 
-        /* ---- auto-update: install a staged release once downloads are idle ---- */
+        /* ---- user accepted the update: ask the service to download + stage it.
+           If the state returns to "available" after the request (e.g. the POST
+           landed while a periodic check was running) ask again. ---- */
+        if (app.online && app.upd_consent && app.upd_prompt_mode == 1 &&
+            !app.upd_install_pending && !g_job &&
+            (!app.upd_install_sent || !strcmp(app.upd_state, "available")) &&
+            strcmp(app.upd_state, "ready") != 0 &&
+            strcmp(app.upd_state, "downloading") != 0 && strcmp(app.upd_state, "extracting") != 0) {
+            request_update_install();
+        }
+
+        /* ---- auto-update: install a staged release once the user confirmed and downloads are idle ---- */
         if (app.online && !g_job && !app.upd_apply_sent && !app.autotest_mode &&
+            app.upd_consent &&
             !strcmp(app.upd_state, "ready") && app.busy_jobs == 0 && !job_active_now() &&
             app.ndl_active == 0 && (app.upd_apply_last == 0 || now - app.upd_apply_last >= 15000)) {
             request_apply_update();
         }
 
         /* ---- input ---- */
-        if (!app.dialog_active) {
+        if (app.upd_prompt_open) {
+            handle_update_prompt_input();
+        } else if (!app.dialog_active) {
             if (app.search_open) handle_search_input();
             else if (app.screen == SCR_CATALOG) handle_catalog_input();
             else if (app.screen == SCR_DETAIL) handle_detail_input();
@@ -3346,6 +3932,7 @@ int main(void) {
         else if (app.screen == SCR_DOWNLOADS) draw_downloads();
         else draw_library();
         if (app.search_open) draw_search_overlay();
+        if (app.upd_prompt_open) draw_update_prompt();
         {
             /* quick fade-in when the screen changes */
             double fdt = now_sec() - fade_t0;

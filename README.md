@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.8.0-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.9.0-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99420-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -45,6 +45,42 @@ pages and files you ask it to, on your own network.
 ---
 
 ## Native PS5 app (`native/`)
+
+> **v2.9.0 — runs on other people's consoles, with or without `elfldr`.**
+> - **Fixed "connect failed (61)" + empty logs on non-dev consoles.** The app
+>   used to read `switchd.elf` and write its log under `/data`, which a normal
+>   PS5 title sandbox cannot see (the dev console only saw it because
+>   ShadowMountPlus overlays `/data` into the sandbox). Payloads are now read
+>   from the app's own package first (`/app0/switchd.elf`, `/app0/updater.elf`;
+>   `/data/...` remains as fallback) and the app log falls back to
+>   `/download0/switchstore/app.log`. The screen shows the log actually in use.
+> - **No ELF loader needed when the sandbox sees `/data`.** `switchd` is now
+>   also compiled into `eboot.bin` and started inside the app as a fallback
+>   when nothing answers on the ELF loader ports (`9021`, then `9020`). It
+>   probes `/data` first; on consoles where the sandbox has no `/data` the
+>   normal payload path through `elfldr` is used (and works even without
+>   `/data`, because the payload runs outside the sandbox).
+> - **Clearer errors.** Loader failures are shown on screen ("no ELF loader on
+>   port 9021 (enable ELF Loader / elfldr in your HEN)") instead of being
+>   overwritten by the raw `connect failed (61)`, and curl transport errors are
+>   logged with the real message.
+> - **Self-update asks first — with the changelog.** `switchd` still checks the
+>   GitHub releases feed on boot and every 15 minutes, but a newer release is
+>   now only announced (`updateState=available`, `updateVersion`, `updateNotes`
+>   from the release body). When the app opens and finds an update waiting it
+>   pops a prompt over whatever screen is showing: the new version, a
+>   scrollable "What changed" release-notes panel (D-pad Up/Down), and a
+>   **Download & install** button. Cross confirms (`POST /api/update/install`),
+>   the prompt then shows download/unpack progress while the package is staged,
+>   and the app applies it through `updater.elf` and restarts. Circle (Later)
+>   skips that version for the session. Nothing is downloaded or installed
+>   without the user pressing Cross.
+> - Verified on console (13.60) for the base build: normal `elfldr` path
+>   (`service started from /app0/switchd.elf`), in-process fallback (boot,
+>   crawl, download + unpack of a test NSP into `/data/eglantineps5/roms`).
+>   The update prompt was added afterwards and is build-verified (clean
+>   `prospero-clang`/`ld` build, artifacts repacked) — first console run of the
+>   prompt is still to come.
 
 > **v2.8.0 — the Library tab shows what is actually on disk, and the app updates itself.**
 > - **Library listing fixed.** The tab used to show a count of 1 but no files
@@ -174,10 +210,14 @@ pages and files you ask it to, on your own network.
    in the usual jailbreak stack, or USB).
 3. A folder loader such as **ShadowMountPlus** registers it on the home screen
    within a few seconds.
-4. Launch **Switch Store**. `elfldr` (usually part of nexHEN / etaHEN) is used to
-   start `switchd.elf` automatically. No `elfldr`? Add
-   `/data/homebrew/PPSA99420/switchd.elf` to your loader's autoload list — the
-   app finds the service on `127.0.0.1:34279` either way.
+4. Launch **Switch Store**. If `elfldr` is running (part of nexHEN / etaHEN;
+   Configuration → Services → ELF Loader), the app starts `switchd.elf`
+   automatically from its own package (`/app0/switchd.elf`). If no ELF loader
+   answers, v2.9.0 starts the same service inside the app — that needs the
+   title sandbox to see `/data` (ShadowMountPlus's fakelib `/data` overlay, on
+   by default). No `/data` and no `elfldr`? Enable ELF Loader in your HEN or
+   add `/data/homebrew/PPSA99420/switchd.elf` to your autoload list — the app
+   shows exactly what is missing on the starting screen.
 5. First launch: wait for the crawl + verification pass to finish, pick a game,
    press **Cross**. When it says *In Eglantine*, open EglantinePS5's Library.
 
@@ -298,6 +338,12 @@ GET /assets/romm/resources/covers/<file>
 
 Verified on a real PS5 (firmware 13.60):
 
+- v2.9.0 normal path: app boots, `service started from /app0/switchd.elf`,
+  service 2.9.0 online (payload with free-space reporting)
+- v2.9.0 in-process fallback (`inproc=1`): service 2.9.0 runs inside the title
+  (freeBytes 0 marks the in-process path), full crawl completes, a direct test
+  zip downloads + unpacks into `/data/eglantineps5/roms` and is recorded in
+  `library.tsv`; logs clean
 - v2.8.0 app boots ("Switch Store 2.8.0 booting"), bundled service reports
   `switchd 2.8.0`, Library `/api/library` lists the downloaded NSP, and the
   GitHub release check reports up to date / stages a newer release.

@@ -46,9 +46,26 @@ fi
 
 # 2. compile the app (objects only - the SDK's clang wrapper supplies the target)
 CFLAGS="-std=c11 -O2 -Wall -Wextra -Wno-unused-function -ffunction-sections -fdata-sections -I$SRC -I$HB/include -I$HB/include/SDL2"
-for f in main ui net json compat app_heap browser_dialog audio; do
+for f in main ui net json compat compat_svc app_heap browser_dialog audio; do
     "$SDK/bin/prospero-clang" $CFLAGS -c "$SRC/$f.c" -o "$BUILD/obj/$f.o"
 done
+
+# 2a. service objects compiled INTO the title: the in-process fallback used
+#     when no ELF loader (elfldr) answers on the console. Same sources as
+#     switchd.elf, built with -DSWITCHD_INPROC (no statvfs, no _exit on
+#     /api/shutdown).
+SVC="$ROOT/service"
+SVCOBJ="$BUILD/svcapp"
+mkdir -p "$SVCOBJ"
+SVC_CFLAGS="-std=c11 -O2 -Wall -Wextra -Wno-unused-function -Wno-unused-variable -Wno-format-truncation -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DSWITCHD_INPROC -I$SVC -I$SVC/vendor/cjson -I$SVC/vendor/sqlite -I$HB/include"
+for f in switchd extract cookies rwlock_shim; do
+    "$SDK/bin/prospero-clang" $SVC_CFLAGS -c "$SVC/$f.c" -o "$SVCOBJ/$f.o"
+done
+"$SDK/bin/prospero-clang" -std=c11 -O2 -w -I"$SVC/vendor/cjson" -c "$SVC/vendor/cjson/cJSON.c" -o "$SVCOBJ/cJSON.o"
+if [ ! -f "$SVCOBJ/sqlite3.o" ] || [ "$SVC/vendor/sqlite/sqlite3.c" -nt "$SVCOBJ/sqlite3.o" ]; then
+    echo "compiling sqlite3 for in-process service..."
+    "$SDK/bin/prospero-clang" -std=c11 -O2 -w -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_THREADSAFE=1 -DSQLITE_TEMP_STORE=3 -DSQLITE_DEFAULT_MEMSTATUS=0 -I"$SVC/vendor/sqlite" -c "$SVC/vendor/sqlite/sqlite3.c" -o "$SVCOBJ/sqlite3.o"
+fi
 
 # 2b. link-only import stubs for the PS5 WebBrowserDialog (common dialog) API
 STUBDIR="$ROOT/tools/stubs/out"
@@ -71,13 +88,20 @@ fi
 # malloc family is wrapped into a 128 MiB sceLibcMspace (src/app_heap.c).
 "$SDK/bin/prospero-lld" -T "$P5/ps5-pie.ld" --eh-frame-hdr \
     --wrap=malloc --wrap=calloc --wrap=realloc --wrap=free --wrap=posix_memalign --wrap=malloc_usable_size \
+    --wrap=pthread_rwlock_init --wrap=pthread_rwlock_destroy \
+    --wrap=pthread_rwlock_rdlock --wrap=pthread_rwlock_wrlock \
+    --wrap=pthread_rwlock_tryrdlock --wrap=pthread_rwlock_trywrlock \
+    --wrap=pthread_rwlock_unlock --wrap=fcntl \
     --version-script "$P5/app-symbols.map" -e _start -o "$BUILD/llvm-pie.elf" \
     "$BUILD/obj/app_crt.o" "$BUILD/obj/app_cpp_runtime.o" \
-    "$BUILD/obj/main.o" "$BUILD/obj/ui.o" "$BUILD/obj/net.o" "$BUILD/obj/json.o" "$BUILD/obj/compat.o" "$BUILD/obj/app_heap.o" "$BUILD/obj/browser_dialog.o" "$BUILD/obj/audio.o" \
+    "$BUILD/obj/main.o" "$BUILD/obj/ui.o" "$BUILD/obj/net.o" "$BUILD/obj/json.o" "$BUILD/obj/compat.o" "$BUILD/obj/compat_svc.o" "$BUILD/obj/app_heap.o" "$BUILD/obj/browser_dialog.o" "$BUILD/obj/audio.o" \
+    "$SVCOBJ/switchd.o" "$SVCOBJ/extract.o" "$SVCOBJ/cookies.o" "$SVCOBJ/rwlock_shim.o" "$SVCOBJ/cJSON.o" "$SVCOBJ/sqlite3.o" \
     --start-group \
         "$HB/lib/libSDL2_ttf.a" "$HB/lib/libSDL2_image.a" "$HB/lib/libSDL2.a" \
         "$HB/lib/libfreetype.a" "$HB/lib/libpng16.a" "$HB/lib/libjpeg.a" \
         "$HB/lib/libwebp.a" "$HB/lib/libwebpdemux.a" "$HB/lib/libz.a" "$HB/lib/libbz2.a" "$HB/lib/libm.a" \
+        -L"$HB/lib" -lcurl -lpsl -lssl -lcrypto -lzstd -larchive -llzma -lbz2 -lz \
+        -L"$SDK/target/lib" -lpthread \
     --end-group \
     --as-needed "$STUBDIR/libSceWebBrowserDialog.so" "$STUBDIR/libSceCommonDialog.so" "$SDK"/target/lib/*.so
 

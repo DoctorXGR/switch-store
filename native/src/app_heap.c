@@ -28,8 +28,10 @@ void sceLibcMspaceFree(void *mspace, void *address);
 int sceLibcMspacePosixMemalign(void *mspace, void **address, size_t alignment, size_t size);
 size_t sceLibcMspaceMallocUsableSize(const void *address);
 
-/* Fixed, process-lifetime heap: do not unmap underneath late C++ destructors. */
-#define HUI_HEAP_SIZE (128u * 1024u * 1024u)
+/* Fixed, process-lifetime heap: do not unmap underneath late C++ destructors.
+   The embedded console service (switchd, curl/OpenSSL/libarchive/SQLite) shares
+   this heap, so it gets 384 MiB (virtual reservation; pages commit on use). */
+#define HUI_HEAP_SIZE (384u * 1024u * 1024u)
 
 static atomic_int hui_heap_state;
 static void *hui_heap_base;
