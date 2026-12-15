@@ -17,6 +17,37 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.8.0 changes
+
+- **Library tab lists the real files.** The app no longer scans
+  `/data/eglantineps5` from the title process. `open_library()` requests the
+  service's `GET /api/library` (which reads `roms/` and `updates/` directly),
+  parses the `files` array and refreshes every 1.5 s while the Library screen is
+  open; the refresh is also forced when a download job finishes. The Library
+  badge and the GAMES / UPDATES & DLC panels therefore agree, including files
+  downloaded in an earlier session.
+- **Automatic updates.** `switchd` gained an update thread:
+  - `GET https://api.github.com/repos/DoctorXGR/switch-store/releases/latest`
+    on boot (after 5 s) and every 15 minutes. A newer `tag_name` downloads the
+    matching `SwitchStore-PPSA99420-*.zip` asset to
+    `/data/switchstore/update/latest.zip`.
+  - `extract_update_zip()` (in `service/extract.c`) unpacks only
+    `PPSA99420/` paths into `/data/switchstore/update/stage`, rejecting
+    absolute paths, `..` components, backslashes and drive prefixes, and checks
+    for `eboot.bin` + `switchd.elf` before writing a `stage/ready` tag.
+  - `/api/status` exposes `updateState`, `updateVersion`, `updateMessage` and
+    `busyJobs`; `/api/update/status` and `POST /api/update/check` are also
+    available. `update.conf` (`api=<url>`) can point the check at a test feed.
+  - The app applies a staged release only when online, no job is active,
+    `busyJobs == 0` and no download is running. It streams `updater.elf` from
+    the package to `elfldr` (`J_APPLY_UPD`), which stops `switchd` through
+    `/api/shutdown`, kills the running title, copies the staged
+    `PPSA99420/` tree over `/data/homebrew/PPSA99420`, writes the applied tag
+    and relaunches the app. Update activity appears in the top bar and the
+    Library screen.
+  - `updater.elf` is built by `build-service.sh` alongside `switchd.elf`.
+- **Patch version:** app and service both report 2.8.0.
+
 ## v2.7.0 changes
 
 - **Interactive Downloads screen.** D-pad / left stick selects any job, the

@@ -34,10 +34,12 @@
 #include "browser_dialog.h"
 #include "audio.h"
 
-#define APP_VERSION "2.7.0"
+#define APP_VERSION "2.8.0"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 #define SERVICE_ELF_1 "/data/homebrew/PPSA99420/switchd.elf"
 #define SERVICE_ELF_2 "/data/switchstore/switchd.elf"
+#define UPDATER_ELF_1 "/data/homebrew/PPSA99420/updater.elf"
+#define UPDATER_ELF_2 "/data/switchstore/updater.elf"
 #define CONF_FILE "/data/switchstore.conf"
 #define LOG_FILE "/data/eglantineps5/switchstore.log"
 #define EGL_ROOT "/data/eglantineps5"
@@ -138,9 +140,11 @@ typedef struct {
     double speed;
 } dl_item_t;
 
+typedef struct { char name[200]; long long size; } egl_entry_t;
+
 typedef enum {
     J_NONE = 0, J_STATUS, J_CATS, J_CATALOG, J_COVER, J_DETAIL, J_START_DL, J_START_TEST, J_JOB, J_JOBS,
-    J_CANCEL, J_PAUSE, J_RESUME, J_OPENED, J_START_SVC
+    J_CANCEL, J_PAUSE, J_RESUME, J_OPENED, J_START_SVC, J_LIB, J_APPLY_UPD
 } jkind_t;
 
 typedef struct job {
@@ -160,6 +164,13 @@ typedef struct job {
     int s_verifying, s_vpending, s_cattotal;
     double s_free, s_total;
     char s_cerr[200];
+    char s_upd_state[24], s_upd_version[64], s_upd_msg[200];
+    int s_busy_jobs;
+
+    /* library listing from the service (authoritative /data/eglantineps5 scan) */
+    egl_entry_t l_roms[120];
+    egl_entry_t l_upd[120];
+    int l_roms_n, l_upd_n;
 
     /* categories */
     category_t c_cats[20];
@@ -271,6 +282,14 @@ typedef struct {
 
     /* library */
     int lib_sel;
+    int lib_pending;
+    unsigned int lib_last_poll;
+
+    /* auto-update (service stages, app applies through updater.elf) */
+    char upd_state[24], upd_version[64], upd_msg[200];
+    int busy_jobs;
+    unsigned int upd_apply_last;
+    int upd_apply_sent;
 
     /* downloads window (all service jobs) */
     dl_item_t dl[12];
@@ -299,6 +318,20 @@ static app_t app;
 static job_t* g_job = NULL;
 static volatile int g_running = 1;
 static int g_catalog_shown = -1; /* total reported by the last loaded catalogue page */
+
+static egl_entry_t g_egl_roms[120];
+static int g_egl_roms_n;
+static egl_entry_t g_egl_upd[120];
+static int g_egl_upd_n;
+
+static void sort_egl_entries(egl_entry_t* out, int n) {
+    for (int i = 1; i < n; i++) {
+        egl_entry_t key = out[i];
+        int k = i - 1;
+        while (k >= 0 && strcasecmp(out[k].name, key.name) > 0) { out[k + 1] = out[k]; k--; }
+        out[k + 1] = key;
+    }
+}
 
 /* ------------------------------------------------------------------ logging */
 
@@ -564,6 +597,10 @@ static int thread_main(void* arg) {
                 j->s_free = jnum(jget(root, "freeBytes"), 0);
                 j->s_total = jnum(jget(root, "totalBytes"), 0);
                 snprintf(j->s_cerr, sizeof j->s_cerr, "%s", jstr(jget(root, "crawlError"), ""));
+                j->s_busy_jobs = jint(jget(root, "busyJobs"), 0);
+                snprintf(j->s_upd_state, sizeof j->s_upd_state, "%s", jstr(jget(root, "updateState"), ""));
+                snprintf(j->s_upd_version, sizeof j->s_upd_version, "%s", jstr(jget(root, "updateVersion"), ""));
+                snprintf(j->s_upd_msg, sizeof j->s_upd_msg, "%s", jstr(jget(root, "updateMessage"), ""));
                 json_free(root);
                 j->ok = 1;
             }
@@ -794,6 +831,52 @@ static int thread_main(void* arg) {
         } else {
             snprintf(j->err, sizeof j->err, "%s", e[0] ? e : "could not start the service");
         }
+    } else if (j->kind == J_LIB) {
+        snprintf(url, sizeof url, "%s/api/library", SERVICE_BASE);
+        if (http_request("GET", url, NULL, NULL, &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
+        else if (r.status != 200 || !r.body) { snprintf(j->err, sizeof j->err, "HTTP %d", r.status); http_resp_free(&r); }
+        else {
+            jval* root = json_parse(r.body);
+            http_resp_free(&r);
+            if (!root) snprintf(j->err, sizeof j->err, "bad library JSON");
+            else {
+                jval* files = jget(root, "files");
+                int n = jlen(files);
+                j->l_roms_n = 0;
+                j->l_upd_n = 0;
+                for (int i = 0; i < n; i++) {
+                    jval* it = jat(files, i);
+                    const char* name = jstr(jget(it, "name"), "");
+                    if (!name[0]) continue;
+                    int is_upd = !strcmp(jstr(jget(it, "dir"), "roms"), "updates");
+                    egl_entry_t* dst;
+                    if (is_upd) {
+                        if (j->l_upd_n >= 120) continue;
+                        dst = &j->l_upd[j->l_upd_n++];
+                    } else {
+                        if (j->l_roms_n >= 120) continue;
+                        dst = &j->l_roms[j->l_roms_n++];
+                    }
+                    memset(dst, 0, sizeof *dst);
+                    snprintf(dst->name, sizeof dst->name, "%s", name);
+                    dst->size = (long long)jnum(jget(it, "size"), 0);
+                }
+                json_free(root);
+                j->ok = 1;
+            }
+        }
+    } else if (j->kind == J_APPLY_UPD) {
+        char e[200] = {0};
+        const char* paths[2] = {UPDATER_ELF_1, UPDATER_ELF_2};
+        int rc = -1;
+        for (int i = 0; i < 2 && rc != 0; i++) {
+            struct stat st;
+            if (stat(paths[i], &st) != 0 || st.st_size < 1000) continue;
+            rc = stream_file_to_loader(paths[i], e, sizeof e);
+            if (rc == 0) snprintf(j->s1, sizeof j->s1, "%s", paths[i]);
+        }
+        if (rc == 0) j->ok = 1;
+        else snprintf(j->err, sizeof j->err, "%s", e[0] ? e : "cannot send updater to elfldr");
     }
     __sync_synchronize();
     j->done = 1;
@@ -1180,6 +1263,25 @@ static void request_jobs(void) {
     if (!start_job(j)) app.dl_pending = 0;
 }
 
+static void request_library(void) {
+    if (!app.online || g_job || app.lib_pending) return;
+    job_t* j = calloc(1, sizeof(job_t));
+    if (!j) return;
+    j->kind = J_LIB;
+    app.lib_pending = 1;
+    app.lib_last_poll = SDL_GetTicks();
+    if (!start_job(j)) app.lib_pending = 0;
+}
+
+static void request_apply_update(void) {
+    if (g_job || app.upd_apply_sent) return;
+    job_t* j = calloc(1, sizeof(job_t));
+    if (!j) return;
+    j->kind = J_APPLY_UPD;
+    app.upd_apply_last = SDL_GetTicks();
+    start_job(j);
+}
+
 static void request_start_service(void) {
     if (g_job) return;
     job_t* j = calloc(1, sizeof(job_t));
@@ -1212,6 +1314,10 @@ static void consume_job(job_t* j) {
             app.verifying = j->s_verifying;
             app.verify_pending = j->s_vpending;
             app.catalog_total = j->s_cattotal;
+            app.busy_jobs = j->s_busy_jobs;
+            snprintf(app.upd_state, sizeof app.upd_state, "%s", j->s_upd_state);
+            snprintf(app.upd_version, sizeof app.upd_version, "%s", j->s_upd_version);
+            snprintf(app.upd_msg, sizeof app.upd_msg, "%s", j->s_upd_msg);
             /* New games became playable (verification / crawl added games):
                refresh sidebar counts and the grid quickly so they show up as
                the console verifies them instead of after a long wait. */
@@ -1370,6 +1476,7 @@ static void consume_job(job_t* j) {
             app.job_total = j->r_total;
             if (job_terminal(app.job_state)) {
                 logmsg("job %d %s: %s %s", app.job_id, app.job_state, app.job_msg, app.job_err);
+                app.lib_last_poll = 0;
                 if (!strcmp(app.job_state, "done") && app.job_wp > 0 && app.job_wp != 900000) {
                     for (int i = 0; i < app.n; i++)
                         if (app.items[i].id == app.job_wp) app.items[i].ready = 1;
@@ -1432,6 +1539,29 @@ static void consume_job(job_t* j) {
         else logmsg("%s failed for job %d: %s", what, j->a, j->err);
         app.job_last_poll = 0;
         app.dl_last_poll = 0;
+    } else if (j->kind == J_LIB) {
+        app.lib_pending = 0;
+        if (j->ok) {
+            int prev_roms = g_egl_roms_n, prev_upd = g_egl_upd_n;
+            sort_egl_entries(j->l_roms, j->l_roms_n);
+            sort_egl_entries(j->l_upd, j->l_upd_n);
+            memcpy(g_egl_roms, j->l_roms, sizeof(egl_entry_t) * (size_t)j->l_roms_n);
+            memcpy(g_egl_upd, j->l_upd, sizeof(egl_entry_t) * (size_t)j->l_upd_n);
+            g_egl_roms_n = j->l_roms_n;
+            g_egl_upd_n = j->l_upd_n;
+            if (prev_roms != g_egl_roms_n || prev_upd != g_egl_upd_n)
+                logmsg("library: %d game(s), %d update(s) on disk%s%s", g_egl_roms_n, g_egl_upd_n,
+                       g_egl_roms_n > 0 ? " - " : "", g_egl_roms_n > 0 ? g_egl_roms[0].name : "");
+        } else {
+            logmsg("library refresh failed: %s", j->err);
+        }
+    } else if (j->kind == J_APPLY_UPD) {
+        if (j->ok) {
+            app.upd_apply_sent = 1;
+            logmsg("update: updater sent to elfldr from %s - the app will restart", j->s1);
+        } else {
+            logmsg("update: could not start updater: %s", j->err);
+        }
     }
 }
 
@@ -1770,7 +1900,7 @@ static void draw_topbar(void) {
     draw_tab(tx, 28, 46, "Downloads", app.screen == SCR_DOWNLOADS, dl_badge);
 
     /* status cluster, right aligned */
-    char l1[128], l2[160];
+    char l1[128], l2[256];
     uint32_t dot = C_GREEN;
     int dl_active = 0;
     if (app.online) {
@@ -1805,6 +1935,18 @@ static void draw_topbar(void) {
         dot = C_RED2;
         snprintf(l1, sizeof l1, "STARTING SERVICE…");
         snprintf(l2, sizeof l2, "console service · port 34279");
+    }
+    {
+        char usuf[96] = "";
+        if (!strcmp(app.upd_state, "ready") && app.upd_version[0])
+            snprintf(usuf, sizeof usuf, "  ·  update %s ready", app.upd_version);
+        else if (!strcmp(app.upd_state, "downloading") && app.upd_version[0])
+            snprintf(usuf, sizeof usuf, "  ·  downloading update %s", app.upd_version);
+        else if (!strcmp(app.upd_state, "extracting") && app.upd_version[0])
+            snprintf(usuf, sizeof usuf, "  ·  unpacking update %s", app.upd_version);
+        else if (!strcmp(app.upd_state, "checking"))
+            snprintf(usuf, sizeof usuf, "  ·  checking for updates");
+        if (usuf[0]) strncat(l2, usuf, sizeof l2 - strlen(l2) - 1);
     }
     int w1 = ui_text_w(F_SM, l1);
     ui_text_right(F_SM, 1820, 25, l1, C_TEXT2);
@@ -2397,12 +2539,6 @@ static void draw_detail(void) {
 
 /* ------------------------------------------------------------------ library screen */
 
-typedef struct { char name[200]; long long size; } egl_entry_t;
-static egl_entry_t g_egl_roms[120];
-static int g_egl_roms_n;
-static egl_entry_t g_egl_upd[120];
-static int g_egl_upd_n;
-
 static int scan_dir(const char* dir, egl_entry_t* out, int max) {
     int n = 0;
     DIR* d = opendir(dir);
@@ -2431,6 +2567,12 @@ static int scan_dir(const char* dir, egl_entry_t* out, int max) {
 static void rescan_egl(void) {
     g_egl_roms_n = scan_dir(EGL_ROMS, g_egl_roms, 120);
     g_egl_upd_n = scan_dir(EGL_UPD, g_egl_upd, 120);
+}
+
+static void open_library(void) {
+    app.screen = SCR_LIBRARY;
+    rescan_egl();
+    app.lib_last_poll = 0; /* force a fresh /api/library request */
 }
 
 static void draw_library_panel(int x, int y, int w, int h, const char* title, const char* path,
@@ -2475,6 +2617,21 @@ static void draw_library(void) {
     draw_topbar();
     ui_text(F_H1, 100, 126, "Library", C_TEXT);
     ui_text(F_SM, 102, 188, "EglantinePS5  ·  Games: /data/eglantineps5/roms  ·  Updates & DLC: /data/eglantineps5/updates", C_TEXT3);
+    if (app.upd_apply_sent) {
+        char up[220];
+        snprintf(up, sizeof up, "Auto-update  ·  installing %s  ·  the app will restart",
+                 app.upd_version[0] ? app.upd_version : "update");
+        ui_text(F_SM, 102, 214, up, C_GREEN);
+    } else if (!strcmp(app.upd_state, "ready") || !strcmp(app.upd_state, "downloading") ||
+               !strcmp(app.upd_state, "extracting") || !strcmp(app.upd_state, "checking")) {
+        char up[220];
+        if (app.upd_version[0])
+            snprintf(up, sizeof up, "Auto-update  ·  %s  ·  %s",
+                     app.upd_msg[0] ? app.upd_msg : app.upd_state, app.upd_version);
+        else
+            snprintf(up, sizeof up, "Auto-update  ·  %s", app.upd_msg[0] ? app.upd_msg : app.upd_state);
+        ui_text(F_SM, 102, 214, up, C_AMBER);
+    }
 
     if (app.free_known && app.free_bytes > 0) {
         char tmp[32], fb[64];
@@ -2737,7 +2894,7 @@ static void start_job_for_selected_option(void) {
 static void handle_catalog_input(void) {
     if (!app.online) {
         if (g_hits[PB_A] && !g_job) request_status();
-        if (g_hits[PB_START]) { app.screen = SCR_LIBRARY; rescan_egl(); }
+        if (g_hits[PB_START]) { open_library(); }
         if (g_hits[PB_X]) { app.screen = SCR_DOWNLOADS; app.dl_last_poll = 0; }
         return;
     }
@@ -2810,8 +2967,7 @@ static void handle_catalog_input(void) {
         trigger_catalog_reload();
     }
     if (g_hits[PB_START]) {
-        app.screen = SCR_LIBRARY;
-        rescan_egl();
+        open_library();
     }
     if (g_hits[PB_X]) {
         app.screen = SCR_DOWNLOADS;
@@ -2866,7 +3022,7 @@ static int dl_selected_index(void) {
 
 static void handle_downloads_input(void) {
     if (g_hits[PB_B]) { app.screen = SCR_CATALOG; return; }
-    if (g_hits[PB_START]) { app.screen = SCR_LIBRARY; rescan_egl(); return; }
+    if (g_hits[PB_START]) { open_library(); return; }
     if (app.ndl <= 0) return;
     int sel = dl_selected_index();
     if (sel < 0) return;
@@ -2900,7 +3056,7 @@ static void handle_detail_input(void) {
         app.detail_need = 0;
         return;
     }
-    if (g_hits[PB_START]) { app.screen = SCR_LIBRARY; rescan_egl(); return; }
+    if (g_hits[PB_START]) { open_library(); return; }
     if (app.d.nopts > 0 && !job_active_now()) {
         if (g_hits[PB_DOWN]) { if (app.opt_sel < app.d.nopts - 1) app.opt_sel++; }
         if (g_hits[PB_UP]) { if (app.opt_sel > 0) app.opt_sel--; }
@@ -3151,6 +3307,20 @@ int main(void) {
                                            ? 700u
                                            : ((app.ndl_active > 0 || job_active_now()) ? 1200u : 6000u);
             if (app.dl_last_poll == 0 || now - app.dl_last_poll >= dl_interval) request_jobs();
+        }
+
+        /* ---- library listing (authoritative scan done by the service) ---- */
+        if (app.online && !g_job && !app.lib_pending) {
+            int due = app.lib_last_poll == 0;
+            if (app.screen == SCR_LIBRARY && now - app.lib_last_poll >= 1500) due = 1;
+            if (due) request_library();
+        }
+
+        /* ---- auto-update: install a staged release once downloads are idle ---- */
+        if (app.online && !g_job && !app.upd_apply_sent && !app.autotest_mode &&
+            !strcmp(app.upd_state, "ready") && app.busy_jobs == 0 && !job_active_now() &&
+            app.ndl_active == 0 && (app.upd_apply_last == 0 || now - app.upd_apply_last >= 15000)) {
+            request_apply_update();
         }
 
         /* ---- input ---- */

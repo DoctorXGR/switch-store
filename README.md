@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.7.0-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.8.0-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99420-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -45,6 +45,23 @@ pages and files you ask it to, on your own network.
 ---
 
 ## Native PS5 app (`native/`)
+
+> **v2.8.0 — the Library tab shows what is actually on disk, and the app updates itself.**
+> - **Library listing fixed.** The tab used to show a count of 1 but no files
+>   (the title process scanning `/data/eglantineps5` itself). The app now asks
+>   the console service for an authoritative `GET /api/library` scan, so games
+>   and updates appear in the GAMES / UPDATES & DLC panels as soon as they land
+>   on disk. Downloading *ACA NeoGeo: Metal Slug 3* now shows the `.nsp` in the
+>   Library as expected, and the badge and the list agree.
+> - **Automatic updates, console-side.** `switchd` checks the public
+>   `DoctorXGR/switch-store` GitHub releases feed on boot and every 15 minutes,
+>   downloads a newer `SwitchStore-PPSA99420-vX.zip` directly on the console,
+>   unpacks it to `/data/switchstore/update/stage` and marks it ready. Once no
+>   download is active the app streams the bundled `updater.elf` to `elfldr`;
+>   it stops the old service and title, swaps the package in
+>   `/data/homebrew/PPSA99420` and relaunches the app. Update activity is shown
+>   in the top bar and on the Library screen. The whole path stays on the
+>   console — no PC is involved.
 
 > **v2.7.0 — pause / resume / cancel downloads, Downloads navigation, exact library paths.**
 > Fully console-only: the app talks only to `127.0.0.1:34279`; the bundled
@@ -281,6 +298,9 @@ GET /assets/romm/resources/covers/<file>
 
 Verified on a real PS5 (firmware 13.60):
 
+- v2.8.0 app boots ("Switch Store 2.8.0 booting"), bundled service reports
+  `switchd 2.8.0`, Library `/api/library` lists the downloaded NSP, and the
+  GitHub release check reports up to date / stages a newer release.
 - v2.7.0 app boots ("Switch Store 2.7.0 booting"), bundled service reports
   2.7.0, catalogue loads 3,919 playable games
 - v2.7.0 live dlarchive download on console: paused at 236,256 bytes → state

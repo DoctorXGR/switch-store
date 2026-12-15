@@ -35,8 +35,11 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.7.0"
+#define SVC_VERSION "2.8.0"
 #define ROMSLAB "https://romslab.com"
+#ifndef UPDATE_API_URL
+#define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
+#endif
 /* nswvault.com (1Fichier) was dropped in 2.4.0: 1Fichier's free downloads
    are per-IP rate limited ("you must wait N minutes", 10-60+ min), which
    cannot be bypassed automatically on the console. Its old catalogue ids
@@ -3049,6 +3052,414 @@ static cJSON* job_json_locked(job_t* j) {
     return o;
 }
 
+/* ------------------------------------------------------------------ auto update
+   The service checks the GitHub releases feed for DoctorXGR/switch-store,
+   downloads a newer SwitchStore-PPSA99420-vX.zip and unpacks it into
+   /data/switchstore/update/stage/PPSA99420. The app notices state=ready in
+   /api/status, streams updater.elf to elfldr, and the updater swaps the
+   package in and relaunches the title. */
+
+static pthread_mutex_t g_upd_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_upd_state[24] = "idle";
+static char g_upd_version[64] = "";
+static char g_upd_message[200] = "";
+static double g_upd_got = 0, g_upd_total = 0;
+static volatile int g_upd_running = 0;
+
+static void update_set_state(const char* state, const char* version, const char* msg) {
+    pthread_mutex_lock(&g_upd_lock);
+    if (state) snprintf(g_upd_state, sizeof g_upd_state, "%s", state);
+    if (version != NULL) snprintf(g_upd_version, sizeof g_upd_version, "%s", version);
+    if (msg != NULL) snprintf(g_upd_message, sizeof g_upd_message, "%s", msg);
+    pthread_mutex_unlock(&g_upd_lock);
+}
+
+static void update_set_progress(double got, double total) {
+    pthread_mutex_lock(&g_upd_lock);
+    g_upd_got = got;
+    if (total > 0) g_upd_total = total;
+    pthread_mutex_unlock(&g_upd_lock);
+}
+
+static void update_json_fields(cJSON* o) {
+    char st[24], ver[64], msg[200];
+    double got, total;
+    pthread_mutex_lock(&g_upd_lock);
+    snprintf(st, sizeof st, "%s", g_upd_state);
+    snprintf(ver, sizeof ver, "%s", g_upd_version);
+    snprintf(msg, sizeof msg, "%s", g_upd_message);
+    got = g_upd_got;
+    total = g_upd_total;
+    pthread_mutex_unlock(&g_upd_lock);
+    cJSON_AddStringToObject(o, "state", st);
+    cJSON_AddStringToObject(o, "version", ver);
+    cJSON_AddStringToObject(o, "message", msg);
+    cJSON_AddNumberToObject(o, "got", got);
+    cJSON_AddNumberToObject(o, "total", total);
+    cJSON_AddStringToObject(o, "current", SVC_VERSION);
+}
+
+static int update_parse_ver(const char* s, int v[3]) {
+    v[0] = v[1] = v[2] = 0;
+    if (!s) return 0;
+    while (*s && !isdigit((unsigned char)*s)) s++;
+    if (!*s) return 0;
+    return sscanf(s, "%d.%d.%d", &v[0], &v[1], &v[2]) >= 1;
+}
+
+static int update_ver_cmp(const char* a, const char* b) {
+    int va[3] = {0, 0, 0}, vb[3] = {0, 0, 0};
+    update_parse_ver(a, va);
+    update_parse_ver(b, vb);
+    for (int i = 0; i < 3; i++)
+        if (va[i] != vb[i]) return va[i] < vb[i] ? -1 : 1;
+    return 0;
+}
+
+static void update_trim(char* s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t'))
+        s[--n] = 0;
+    char* p = s;
+    while (*p == ' ' || *p == '\t') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+}
+
+static int update_read_small(const char* path, char* out, size_t cap) {
+    out[0] = 0;
+    FILE* f = fopen(path, "r");
+    if (!f) return -1;
+    size_t n = fread(out, 1, cap - 1, f);
+    out[n] = 0;
+    fclose(f);
+    update_trim(out);
+    return out[0] ? 0 : -1;
+}
+
+static void update_rm_rf(const char* path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR* d = opendir(path);
+        if (d) {
+            struct dirent* e;
+            while ((e = readdir(d))) {
+                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                char child[600];
+                snprintf(child, sizeof child, "%s/%s", path, e->d_name);
+                update_rm_rf(child);
+            }
+            closedir(d);
+        }
+        rmdir(path);
+    } else {
+        unlink(path);
+    }
+}
+
+static void update_cleanup_stage(void) {
+    update_rm_rf(UPDATE_DIR "/stage");
+    unlink(UPDATE_DIR "/latest.zip");
+    unlink(UPDATE_DIR "/latest.zip.part");
+    unlink(UPDATE_DIR "/applied");
+}
+
+static size_t update_write_cb(char* d, size_t a, size_t b, void* u) {
+    return fwrite(d, a, b, (FILE*)u);
+}
+
+static int update_progress_cb(void* u, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal,
+                              curl_off_t ulnow) {
+    (void)u;
+    (void)ultotal;
+    (void)ulnow;
+    update_set_progress((double)dlnow, (double)dltotal);
+    return 0;
+}
+
+/* GET the release JSON with GitHub API headers (separate from the catalogue
+   client's browser Accept header). */
+static int update_http_get(const char* url, char** out, size_t* outlen, long* status, size_t maxbytes) {
+    *out = NULL;
+    if (outlen) *outlen = 0;
+    if (status) *status = 0;
+    CURL* c = curl_easy_init();
+    if (!c) return -1;
+    struct curl_blob blob = {(void*)orbit_ca_pem, orbit_ca_pem_len, CURL_BLOB_COPY};
+    curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &blob);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "SwitchStore-Updater/1.0");
+    struct curl_slist* hdr = NULL;
+    hdr = curl_slist_append(hdr, "Accept: application/vnd.github+json");
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 25L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
+    membuf_t m;
+    memset(&m, 0, sizeof m);
+    m.max = maxbytes ? maxbytes : 2 * 1024 * 1024;
+    m.data = malloc(16384);
+    if (!m.data) {
+        curl_slist_free_all(hdr);
+        curl_easy_cleanup(c);
+        return -1;
+    }
+    m.cap = 16384;
+    m.data[0] = 0;
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
+    CURLcode rc = curl_easy_perform(c);
+    long st = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
+    curl_slist_free_all(hdr);
+    curl_easy_cleanup(c);
+    if (status) *status = st;
+    if (rc != CURLE_OK) {
+        free(m.data);
+        return -1;
+    }
+    *out = m.data;
+    if (outlen) *outlen = m.len;
+    return 0;
+}
+
+static int update_download(const char* url, const char* path, long* out_status) {
+    if (out_status) *out_status = 0;
+    FILE* f = fopen(path, "wb");
+    if (!f) return -1;
+    CURL* c = curl_easy_init();
+    if (!c) {
+        fclose(f);
+        return -1;
+    }
+    struct curl_blob blob = {(void*)orbit_ca_pem, orbit_ca_pem_len, CURL_BLOB_COPY};
+    curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &blob);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, UA_CHROME);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 600L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, update_write_cb);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, f);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, update_progress_cb);
+    CURLcode rc = curl_easy_perform(c);
+    long st = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
+    curl_easy_cleanup(c);
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+    if (out_status) *out_status = st;
+    return rc == CURLE_OK ? 0 : -1;
+}
+
+static int update_check_run(void) {
+    if (__sync_lock_test_and_set(&g_upd_running, 1)) return -1;
+    mkdir_p(DATA_ROOT);
+    mkdir_p(UPDATE_DIR);
+    mkdir_p(UPDATE_DIR "/stage");
+
+    char ready_tag[80] = "", applied_tag[80] = "";
+    update_read_small(UPDATE_DIR "/stage/ready", ready_tag, sizeof ready_tag);
+    update_read_small(UPDATE_DIR "/applied", applied_tag, sizeof applied_tag);
+    if (ready_tag[0]) {
+        if (update_ver_cmp(ready_tag, SVC_VERSION) <= 0) {
+            slog("update: staged %s is current (%s) - cleaning up", ready_tag, SVC_VERSION);
+            update_cleanup_stage();
+            ready_tag[0] = 0;
+        } else if (applied_tag[0] && !strcmp(applied_tag, ready_tag)) {
+            slog("update: %s was applied but service is still %s - discarding release", ready_tag,
+                 SVC_VERSION);
+            update_cleanup_stage();
+            ready_tag[0] = 0;
+        } else {
+            slog("update: %s already staged", ready_tag);
+            update_set_state("ready", ready_tag, "Update staged, waiting to install");
+            __sync_lock_release(&g_upd_running);
+            return 0;
+        }
+    }
+
+    update_set_state("checking", "", "Checking for updates");
+    char api[400];
+    snprintf(api, sizeof api, "%s", UPDATE_API_URL);
+    {
+        FILE* cf = fopen(UPDATE_DIR "/update.conf", "r");
+        if (cf) {
+            char line[500];
+            while (fgets(line, sizeof line, cf)) {
+                update_trim(line);
+                if (!strncmp(line, "api=", 4) && line[4]) {
+                    snprintf(api, sizeof api, "%s", line + 4);
+                    break;
+                }
+            }
+            fclose(cf);
+        }
+    }
+
+    char* body = NULL;
+    size_t blen = 0;
+    long status = 0;
+    int rc = update_http_get(api, &body, &blen, &status, 2 * 1024 * 1024);
+    if (rc != 0 || status != 200 || !body) {
+        slog("update: check failed (%s HTTP %ld)", rc != 0 ? "transport error" : "bad response", status);
+        update_set_state("error", "", "Update check failed (GitHub unreachable)");
+        free(body);
+        __sync_lock_release(&g_upd_running);
+        return -1;
+    }
+    cJSON* root = cJSON_ParseWithLength(body, blen);
+    free(body);
+    if (!root) {
+        slog("update: release JSON could not be parsed");
+        update_set_state("error", "", "Update check failed (bad release JSON)");
+        __sync_lock_release(&g_upd_running);
+        return -1;
+    }
+
+    char tag[64] = "", asset_name[200] = "", asset_url[600] = "";
+    double asset_size = 0;
+    const char* t = js(root, "tag_name");
+    if (t) snprintf(tag, sizeof tag, "%s", t);
+    cJSON* assets = cJSON_GetObjectItemCaseSensitive(root, "assets");
+    int na = (assets && cJSON_IsArray(assets)) ? cJSON_GetArraySize(assets) : 0;
+    for (int i = 0; i < na; i++) {
+        cJSON* a = cJSON_GetArrayItem(assets, i);
+        const char* nm = js(a, "name");
+        const char* url = js(a, "browser_download_url");
+        if (!nm || !url || !*url || !ends_ci(nm, ".zip")) continue;
+        if (strstr(nm, "PPSA99420")) {
+            snprintf(asset_name, sizeof asset_name, "%s", nm);
+            snprintf(asset_url, sizeof asset_url, "%s", url);
+            asset_size = ji(a, "size", 0);
+            break;
+        }
+        if (!asset_name[0]) {
+            snprintf(asset_name, sizeof asset_name, "%s", nm);
+            snprintf(asset_url, sizeof asset_url, "%s", url);
+            asset_size = ji(a, "size", 0);
+        }
+    }
+    cJSON_Delete(root);
+
+    int vtmp[3];
+    if (!tag[0] || !update_parse_ver(tag, vtmp)) {
+        slog("update: release has no usable tag");
+        update_set_state("error", "", "Update check failed (bad release tag)");
+        __sync_lock_release(&g_upd_running);
+        return -1;
+    }
+    if (update_ver_cmp(tag, SVC_VERSION) <= 0) {
+        slog("update: latest is %s, running %s - up to date", tag, SVC_VERSION);
+        update_set_state("uptodate", tag, "Up to date");
+        __sync_lock_release(&g_upd_running);
+        return 0;
+    }
+    if (!asset_url[0]) {
+        slog("update: release %s has no zip asset", tag);
+        update_set_state("error", tag, "Release has no zip asset");
+        __sync_lock_release(&g_upd_running);
+        return -1;
+    }
+
+    slog("update: %s available (running %s) - downloading %s", tag, SVC_VERSION, asset_name);
+    update_set_state("downloading", tag, "Downloading update");
+    update_set_progress(0, asset_size);
+    char part[420], zip[420];
+    snprintf(part, sizeof part, "%s/latest.zip.part", UPDATE_DIR);
+    snprintf(zip, sizeof zip, "%s/latest.zip", UPDATE_DIR);
+    long dstatus = 0;
+    if (update_download(asset_url, part, &dstatus) != 0 || dstatus != 200) {
+        slog("update: download failed (HTTP %ld)", dstatus);
+        unlink(part);
+        update_set_state("error", tag, "Update download failed");
+        __sync_lock_release(&g_upd_running);
+        return -1;
+    }
+    unlink(zip);
+    if (rename(part, zip) != 0) {
+        unlink(part);
+        update_set_state("error", tag, "Update download failed");
+        __sync_lock_release(&g_upd_running);
+        return -1;
+    }
+    update_set_state("extracting", tag, "Unpacking update");
+    update_rm_rf(UPDATE_DIR "/stage");
+    mkdir_p(UPDATE_DIR "/stage");
+    char xerr[200] = "";
+    if (extract_update_zip(zip, UPDATE_DIR "/stage", xerr, sizeof xerr) != 0) {
+        slog("update: unpack failed: %s", xerr);
+        update_cleanup_stage();
+        update_set_state("error", tag, xerr[0] ? xerr : "Update unpack failed");
+        __sync_lock_release(&g_upd_running);
+        return -1;
+    }
+    struct stat st;
+    char p[500];
+    snprintf(p, sizeof p, "%s/stage/PPSA99420/eboot.bin", UPDATE_DIR);
+    int okpkg = stat(p, &st) == 0 && st.st_size > 100000;
+    snprintf(p, sizeof p, "%s/stage/PPSA99420/switchd.elf", UPDATE_DIR);
+    okpkg = okpkg && stat(p, &st) == 0 && st.st_size > 100000;
+    if (!okpkg) {
+        slog("update: package %s is missing eboot.bin/switchd.elf", tag);
+        update_cleanup_stage();
+        update_set_state("error", tag, "Update package incomplete");
+        __sync_lock_release(&g_upd_running);
+        return -1;
+    }
+    FILE* rf = fopen(UPDATE_DIR "/stage/ready", "w");
+    if (!rf) {
+        slog("update: cannot write ready marker");
+        update_cleanup_stage();
+        update_set_state("error", tag, "Update stage failed");
+        __sync_lock_release(&g_upd_running);
+        return -1;
+    }
+    fprintf(rf, "%s\n", tag);
+    fflush(rf);
+    fclose(rf);
+    slog("update: %s staged (%s) - waiting for app to install", tag, asset_name);
+    update_set_state("ready", tag, "Update staged, waiting to install");
+    __sync_lock_release(&g_upd_running);
+    return 0;
+}
+
+static void* update_oneshot_thread(void* arg) {
+    (void)arg;
+    update_check_run();
+    return NULL;
+}
+
+static int update_trigger_check(void) {
+    if (g_upd_running) return 0;
+    pthread_t th;
+    if (pthread_create(&th, NULL, update_oneshot_thread, NULL) != 0) return 0;
+    pthread_detach(th);
+    return 1;
+}
+
+static void* update_loop_thread(void* arg) {
+    (void)arg;
+    sleep(5);
+    for (;;) {
+        update_check_run();
+        for (int i = 0; i < 15; i++) sleep(60); /* re-check every 15 minutes */
+    }
+    return NULL;
+}
+
 /* ------------------------------------------------------------------ HTTP server */
 
 static int send_all_fd(int fd, const char* data, size_t len) {
@@ -3113,6 +3524,22 @@ static char* query_param(const char* query, const char* key, char* out, size_t c
 }
 
 static void handle_api(int fd, const char* method, const char* path, const char* query, const char* body, size_t bodylen) {
+    if (!strcmp(path, "/api/update/status")) {
+        cJSON* o = cJSON_CreateObject();
+        update_json_fields(o);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strcmp(path, "/api/update/check") && !strcmp(method, "POST")) {
+        int started = update_trigger_check();
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "started", started ? 1 : 0);
+        update_json_fields(o);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
     if (!strcmp(path, "/api/jobs")) {
         cJSON* o = cJSON_CreateObject();
         cJSON* arr = cJSON_CreateArray();
@@ -3164,6 +3591,30 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         cJSON_AddNumberToObject(o, "installed", inst);
         cJSON_AddNumberToObject(o, "freeBytes", g_free_bytes);
         cJSON_AddNumberToObject(o, "totalBytes", g_total_bytes);
+        {
+            char ust[24], uver[64], umsg[200];
+            pthread_mutex_lock(&g_upd_lock);
+            snprintf(ust, sizeof ust, "%s", g_upd_state);
+            snprintf(uver, sizeof uver, "%s", g_upd_version);
+            snprintf(umsg, sizeof umsg, "%s", g_upd_message);
+            pthread_mutex_unlock(&g_upd_lock);
+            cJSON_AddStringToObject(o, "updateState", ust);
+            cJSON_AddStringToObject(o, "updateVersion", uver);
+            cJSON_AddStringToObject(o, "updateMessage", umsg);
+        }
+        {
+            int busy = 0;
+            pthread_mutex_lock(&g_jobs_lock);
+            for (int bi = 0; bi < MAX_JOBS; bi++) {
+                if (!g_jobs[bi].used) continue;
+                int bs = g_jobs[bi].state;
+                if (bs == JS_NONE || bs == JS_BROWSER || bs == JS_DOWNLOADING || bs == JS_EXTRACTING ||
+                    bs == JS_PAUSED)
+                    busy++;
+            }
+            pthread_mutex_unlock(&g_jobs_lock);
+            cJSON_AddNumberToObject(o, "busyJobs", busy);
+        }
         respond_json(fd, 200, o);
         cJSON_Delete(o);
         return;
@@ -3583,6 +4034,10 @@ int main(void) {
         if (pthread_create(&vt, NULL, verify_thread_fn, NULL) == 0) pthread_detach(vt);
         else slog("verify thread %d failed", i);
     }
+
+    pthread_t updt;
+    if (pthread_create(&updt, NULL, update_loop_thread, NULL) == 0) pthread_detach(updt);
+    else slog("update thread failed");
 
     for (;;) {
         struct sockaddr_in ca;

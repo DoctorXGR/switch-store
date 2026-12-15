@@ -128,6 +128,113 @@ static int run_extract(struct archive* a, extract_req_t* req, int* extracted, in
     return -1;
 }
 
+/* Self-update package (SwitchStore-PPSA99420-vX.zip): extract every regular
+   file under PPSA99420/ into stage_dir, preserving the folder layout
+   (sce_module/, sce_sys/). Paths are validated: no absolute paths, no
+   backslashes, no '..' components. The zip stays untouched. */
+int extract_update_zip(const char* zip_path, const char* stage_dir, char* err, size_t errcap) {
+    if (err && errcap) err[0] = 0;
+    struct archive* a = archive_read_new();
+    if (!a) { snprintf(err, errcap, "out of memory"); return -1; }
+    archive_read_support_filter_all(a);
+    archive_read_support_format_zip(a);
+    if (archive_read_open_filename(a, zip_path, 256 * 1024) != ARCHIVE_OK) {
+        const char* ae = archive_error_string(a);
+        snprintf(err, errcap, "cannot open update zip: %s", ae ? ae : "bad archive");
+        archive_read_free(a);
+        return -1;
+    }
+    unsigned char* buf = malloc(131072);
+    if (!buf) {
+        snprintf(err, errcap, "out of memory");
+        archive_read_close(a);
+        archive_read_free(a);
+        return -1;
+    }
+    int files = 0, ret = 0, rc = ARCHIVE_OK;
+    struct archive_entry* entry = NULL;
+    while ((rc = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
+        const char* pathname = archive_entry_pathname(entry);
+        if (!pathname) continue;
+        while (pathname[0] == '.' && pathname[1] == '/') pathname += 2;
+        if (archive_entry_filetype(entry) != AE_IFREG) continue;
+        if (strncmp(pathname, "PPSA99420/", 10) != 0) continue;
+        int bad = pathname[0] == '/' || strchr(pathname, '\\') != NULL || strchr(pathname, ':') != NULL;
+        const char* p = pathname;
+        while (!bad && *p) {
+            const char* seg = p;
+            while (*p && *p != '/') p++;
+            size_t sl = (size_t)(p - seg);
+            if (sl == 0 || (sl == 2 && seg[0] == '.' && seg[1] == '.')) bad = 1;
+            if (*p == '/') p++;
+        }
+        if (bad || strlen(pathname) > 240) {
+            snprintf(err, errcap, "unsafe path in update zip");
+            ret = -1;
+            break;
+        }
+        char dest[700];
+        snprintf(dest, sizeof dest, "%s/%s", stage_dir, pathname);
+        char dir[700];
+        snprintf(dir, sizeof dir, "%s", dest);
+        char* slash = strrchr(dir, '/');
+        if (slash) { *slash = 0; mkdir_p(dir); }
+        char part[740];
+        snprintf(part, sizeof part, "%s.part", dest);
+        int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd < 0) {
+            snprintf(err, errcap, "cannot write %s (%d)", part, errno);
+            ret = -1;
+            break;
+        }
+        ssize_t n;
+        int wfail = 0;
+        while ((n = archive_read_data(a, buf, 131072)) > 0) {
+            ssize_t off = 0;
+            while (off < n) {
+                ssize_t w = write(fd, buf + off, (size_t)(n - off));
+                if (w <= 0) {
+                    if (errno == EINTR) continue;
+                    wfail = 1;
+                    break;
+                }
+                off += w;
+            }
+            if (wfail) break;
+        }
+        if (n >= 0 && !wfail) fsync(fd);
+        close(fd);
+        if (n < 0 || wfail) {
+            unlink(part);
+            snprintf(err, errcap, "extract failed for %s", pathname);
+            ret = -1;
+            break;
+        }
+        unlink(dest);
+        if (rename(part, dest) != 0) {
+            unlink(part);
+            snprintf(err, errcap, "rename failed for %s (%d)", dest, errno);
+            ret = -1;
+            break;
+        }
+        files++;
+    }
+    if (ret == 0) {
+        if (rc != ARCHIVE_EOF && rc != ARCHIVE_OK) {
+            const char* ae = archive_error_string(a);
+            snprintf(err, errcap, "archive error: %s", ae ? ae : "corrupt update zip");
+            ret = -1;
+        } else if (files == 0) {
+            snprintf(err, errcap, "update zip has no PPSA99420 files");
+            ret = -1;
+        }
+    }
+    free(buf);
+    archive_read_close(a);
+    archive_read_free(a);
+    return ret;
+}
+
 int extract_archive(extract_req_t* req) {
     req->err[0] = 0;
     mkdir_p(req->dest_dir);

@@ -25,6 +25,9 @@
 #ifndef LIB_FILE
 #define LIB_FILE DATA_ROOT "/library.tsv"
 #endif
+#ifndef UPDATE_DIR
+#define UPDATE_DIR DATA_ROOT "/update"
+#endif
 #ifndef LOG_FILE
 #define LOG_FILE DATA_ROOT "/service.log"
 #endif
@@ -62,3 +65,6 @@ typedef struct {
     char err[256];
 } extract_req_t;
 int extract_archive(extract_req_t* req);
+
+/* App self-update zip: extracts only PPSA99420/ paths into stage_dir. */
+int extract_update_zip(const char* zip_path, const char* stage_dir, char* err, size_t errcap);

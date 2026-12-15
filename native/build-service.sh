@@ -38,3 +38,10 @@ echo "linking switchd.elf..."
 ls -l "$BUILD/switchd.elf"
 cp "$BUILD/switchd.elf" "$PKG/switchd.elf"
 echo "built: $PKG/switchd.elf"
+
+echo "building updater.elf..."
+"$CC" -std=c11 -O2 -Wall -Wextra -Wno-unused-function -o "$BUILD/updater.elf" "$ROOT/updater.c" \
+    -lSceUserService -lSceSystemService -lSceSysmodule -lSceNet
+ls -l "$BUILD/updater.elf"
+cp "$BUILD/updater.elf" "$PKG/updater.elf"
+echo "built: $PKG/updater.elf"
