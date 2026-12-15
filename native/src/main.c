@@ -32,8 +32,9 @@
 #include "net.h"
 #include "json.h"
 #include "browser_dialog.h"
+#include "audio.h"
 
-#define APP_VERSION "2.5.0"
+#define APP_VERSION "2.7.0"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 #define SERVICE_ELF_1 "/data/homebrew/PPSA99420/switchd.elf"
 #define SERVICE_ELF_2 "/data/switchstore/switchd.elf"
@@ -138,7 +139,8 @@ typedef struct {
 } dl_item_t;
 
 typedef enum {
-    J_NONE = 0, J_STATUS, J_CATS, J_CATALOG, J_COVER, J_DETAIL, J_START_DL, J_START_TEST, J_JOB, J_JOBS, J_CANCEL, J_OPENED, J_START_SVC
+    J_NONE = 0, J_STATUS, J_CATS, J_CATALOG, J_COVER, J_DETAIL, J_START_DL, J_START_TEST, J_JOB, J_JOBS,
+    J_CANCEL, J_PAUSE, J_RESUME, J_OPENED, J_START_SVC
 } jkind_t;
 
 typedef struct job {
@@ -219,6 +221,13 @@ typedef struct {
     int sel, top_row;
     int cat_pending, cat_pending_offset, cat_pending_append;
     char cat_err[200];
+    int reload_keep_id;
+
+    /* search (catalogue filter + on-screen keyboard overlay) */
+    char search[64];
+    char search_edit[64];
+    int search_open;
+    int search_kr, search_kc;
 
     /* covers */
     cover_entry_t covers[COVER_CACHE];
@@ -269,6 +278,12 @@ typedef struct {
     int ndl_active;
     int dl_pending;
     unsigned int dl_last_poll;
+    int dl_sel_id;
+
+    /* queued control actions (pause/resume/cancel) when another request is busy */
+    int ctl_q_kind[8];
+    int ctl_q_id[8];
+    int ctl_q_head, ctl_q_tail;
 
     /* autotest */
     char autotest_url[300];
@@ -344,6 +359,19 @@ static void json_escape_str(const char* in, char* out, size_t cap) {
         else if (c == '\t') { out[n++] = '\\'; out[n++] = 't'; }
         else if (c < 0x20) n += (size_t)snprintf(out + n, cap - n, "\\u%04x", c);
         else out[n++] = (char)c;
+    }
+    out[n] = 0;
+}
+
+static void url_encode_q(const char* in, char* out, size_t cap) {
+    size_t n = 0;
+    for (const unsigned char* p = (const unsigned char*)(in ? in : ""); *p && n + 4 < cap; p++) {
+        unsigned char c = *p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+            c == '.' || c == '~')
+            out[n++] = (char)c;
+        else
+            n += (size_t)snprintf(out + n, cap - n, "%%%02X", c);
     }
     out[n] = 0;
 }
@@ -437,6 +465,7 @@ static const char* job_state_of(int code) {
         case 5: return "done";
         case 6: return "failed";
         case 7: return "cancelled";
+        case 8: return "paused";
         default: return "idle";
     }
 }
@@ -448,6 +477,7 @@ static int state_code(const char* s) {
     if (!strcmp(s, "done")) return 5;
     if (!strcmp(s, "failed")) return 6;
     if (!strcmp(s, "cancelled")) return 7;
+    if (!strcmp(s, "paused")) return 8;
     return 0;
 }
 static int job_terminal(const char* s) {
@@ -564,8 +594,10 @@ static int thread_main(void* arg) {
         }
     } else if (j->kind == J_CATALOG) {
         const char* sorts[] = {"az", "za", "new"};
-        snprintf(url, sizeof url, "%s/api/catalog?cat=%d&sort=%s&offset=%d&limit=%d", SERVICE_BASE, j->a,
-                 sorts[j->b % 3], j->offset, PAGE_SIZE);
+        char qenc[220] = {0};
+        if (j->s2[0]) url_encode_q(j->s2, qenc, sizeof qenc);
+        snprintf(url, sizeof url, "%s/api/catalog?cat=%d&sort=%s&offset=%d&limit=%d%s%s", SERVICE_BASE, j->a,
+                 sorts[j->b % 3], j->offset, PAGE_SIZE, qenc[0] ? "&q=" : "", qenc);
         if (http_request("GET", url, NULL, NULL, &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
         else if (r.status != 200 || !r.body) { snprintf(j->err, sizeof j->err, "HTTP %d", r.status); http_resp_free(&r); }
         else {
@@ -686,6 +718,7 @@ static int thread_main(void* arg) {
                 else if (!strcmp(j->r_state, "done")) j->r_state_code = 5;
                 else if (!strcmp(j->r_state, "failed")) j->r_state_code = 6;
                 else if (!strcmp(j->r_state, "cancelled")) j->r_state_code = 7;
+                else if (!strcmp(j->r_state, "paused")) j->r_state_code = 8;
                 json_free(root);
                 j->ok = 1;
             }
@@ -727,10 +760,23 @@ static int thread_main(void* arg) {
         snprintf(url, sizeof url, "%s/api/job/%d/opened", SERVICE_BASE, j->a);
         if (http_request("POST", url, NULL, "{}", &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
         else { http_resp_free(&r); j->ok = 1; }
-    } else if (j->kind == J_CANCEL) {
-        snprintf(url, sizeof url, "%s/api/cancel/%d", SERVICE_BASE, j->a);
+    } else if (j->kind == J_CANCEL || j->kind == J_PAUSE || j->kind == J_RESUME) {
+        const char* ep = j->kind == J_CANCEL ? "cancel" : j->kind == J_PAUSE ? "pause" : "resume";
+        snprintf(url, sizeof url, "%s/api/%s/%d", SERVICE_BASE, ep, j->a);
         if (http_request("POST", url, NULL, "{}", &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
-        else { http_resp_free(&r); j->ok = 1; }
+        else {
+            int ok = r.status == 200;
+            if (r.body) {
+                jval* root = json_parse(r.body);
+                if (root) {
+                    ok = jbool(jget(root, "ok"), ok);
+                    json_free(root);
+                }
+            }
+            http_resp_free(&r);
+            j->ok = ok;
+            if (!ok) snprintf(j->err, sizeof j->err, "service refused the %s", ep);
+        }
     } else if (j->kind == J_START_SVC) {
         char e[200] = {0};
         const char* paths[2] = {SERVICE_ELF_1, SERVICE_ELF_2};
@@ -772,7 +818,7 @@ static int start_job(job_t* j) {
 enum {
     PB_A = 0, PB_B, PB_X, PB_Y,
     PB_UP, PB_DOWN, PB_LEFT, PB_RIGHT,
-    PB_L1, PB_R1, PB_L2, PB_R2, PB_START,
+    PB_L1, PB_R1, PB_L2, PB_R2, PB_START, PB_L3,
     PB_COUNT
 };
 
@@ -814,6 +860,7 @@ static int pad_raw(int b) {
         case PB_L2: return SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 8000;
         case PB_R2: return SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 8000;
         case PB_START: return SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_START);
+        case PB_L3: return SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_LEFTSTICK);
     }
     return 0;
 }
@@ -845,13 +892,33 @@ static void input_update(Uint32 now) {
     }
 }
 
+static void search_append(const char* s);
+static void search_backspace(void);
+static void search_apply(void);
+static void search_close(void);
+
 static void pump_events(void) {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_QUIT) g_running = 0;
         if (e.type == SDL_CONTROLLERDEVICEADDED && !g_pad) g_pad = SDL_GameControllerOpen(e.cdevice.which);
         if (e.type == SDL_CONTROLLERDEVICEREMOVED && g_pad) { SDL_GameControllerClose(g_pad); g_pad = NULL; }
+        if (e.type == SDL_TEXTINPUT && app.search_open) {
+            search_append(e.text.text);
+            continue;
+        }
         if (e.type == SDL_KEYDOWN && !e.key.repeat) {
+            if (app.search_open) {
+                if (e.key.keysym.sym == SDLK_BACKSPACE) search_backspace();
+                else if (e.key.keysym.sym == SDLK_RETURN || e.key.keysym.sym == SDLK_KP_ENTER) search_apply();
+                else if (e.key.keysym.sym == SDLK_ESCAPE) search_close();
+                else if (e.key.keysym.sym == SDLK_UP) g_hits[PB_UP] = 1;
+                else if (e.key.keysym.sym == SDLK_DOWN) g_hits[PB_DOWN] = 1;
+                else if (e.key.keysym.sym == SDLK_LEFT) g_hits[PB_LEFT] = 1;
+                else if (e.key.keysym.sym == SDLK_RIGHT) g_hits[PB_RIGHT] = 1;
+                /* letters/digits arrive through SDL_TEXTINPUT */
+                continue;
+            }
             switch (e.key.keysym.sym) {
                 case SDLK_UP: g_hits[PB_UP] = 1; break;
                 case SDLK_DOWN: g_hits[PB_DOWN] = 1; break;
@@ -865,6 +932,8 @@ static void pump_events(void) {
                 case SDLK_q: g_hits[PB_L1] = 1; break;
                 case SDLK_e: g_hits[PB_R1] = 1; break;
                 case SDLK_TAB: g_hits[PB_START] = 1; break;
+                case SDLK_f:
+                case SDLK_SLASH: g_hits[PB_L3] = 1; break;
             }
         }
     }
@@ -881,6 +950,63 @@ static void trigger_catalog_reload(void) {
     app.top_row = 0;
     app.cat_err[0] = 0;
     app.gen_loaded = 0;
+}
+
+/* ---- search helpers ---- */
+static const char* const KB_ROWS[4][10] = {
+    {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
+    {"Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"},
+    {"A", "S", "D", "F", "G", "H", "J", "K", "L", "-"},
+    {"Z", "X", "C", "V", "B", "N", "M", ".", "'", "DEL"},
+};
+static const char* const KB_BOTTOM[3] = {"SPACE", "CLEAR", "SEARCH"};
+
+static void search_append(const char* s) {
+    if (!s || !*s) return;
+    size_t cur = strlen(app.search_edit);
+    for (const unsigned char* p = (const unsigned char*)s; *p && cur + 1 < sizeof app.search_edit; p++) {
+        unsigned char c = *p;
+        if (c < 0x20) continue;
+        if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
+        app.search_edit[cur++] = (char)c;
+    }
+    app.search_edit[cur] = 0;
+}
+
+static void search_backspace(void) {
+    size_t n = strlen(app.search_edit);
+    if (!n) return;
+    n--;
+    while (n > 0 && ((unsigned char)app.search_edit[n] & 0xC0) == 0x80) n--;
+    app.search_edit[n] = 0;
+}
+
+static void search_close(void) {
+    app.search_open = 0;
+    SDL_StopTextInput();
+}
+
+static void search_apply(void) {
+    char* s = app.search_edit;
+    while (*s == ' ') s++;
+    size_t n = strlen(s);
+    while (n > 0 && s[n - 1] == ' ') s[--n] = 0;
+    snprintf(app.search, sizeof app.search, "%s", s);
+    app.search_open = 0;
+    SDL_StopTextInput();
+    if (app.search[0]) app.cat_sel = 0; /* search runs across every category */
+    app.reload_keep_id = 0;
+    trigger_catalog_reload();
+    logmsg("search: '%s'", app.search);
+}
+
+static void search_open_overlay(void) {
+    if (!app.online) return;
+    snprintf(app.search_edit, sizeof app.search_edit, "%s", app.search);
+    app.search_open = 1;
+    app.search_kr = 2;
+    app.search_kc = 0;
+    SDL_StartTextInput();
 }
 
 static void request_status(void) {
@@ -910,6 +1036,7 @@ static void request_catalog(int offset, int append) {
     j->b = app.sort_idx;
     j->offset = offset;
     j->append = append;
+    snprintf(j->s2, sizeof j->s2, "%s", app.search);
     app.cat_pending = 1;
     app.cat_pending_offset = offset;
     app.cat_pending_append = append;
@@ -990,13 +1117,48 @@ static void request_job_poll(void) {
     start_job(j);
 }
 
-static void request_cancel_job(void) {
-    if (app.job_id <= 0 || g_job) return;
+/* Send one control request (pause/resume/cancel). If another network request
+   is in flight, remember it and dispatch as soon as that one finishes — the
+   user's button press must never be silently dropped. */
+static void enqueue_job_ctl(int kind, int id) {
+    int next = (app.ctl_q_tail + 1) % 8;
+    if (next == app.ctl_q_head) return; /* full: drop oldest? keep latest is fine */
+    app.ctl_q_kind[app.ctl_q_tail] = kind;
+    app.ctl_q_id[app.ctl_q_tail] = id;
+    app.ctl_q_tail = next;
+}
+
+static void dispatch_job_ctl(int kind, int id) {
+    if (id <= 0) return;
+    if (g_job) {
+        enqueue_job_ctl(kind, id);
+        return;
+    }
     job_t* j = calloc(1, sizeof(job_t));
     if (!j) return;
-    j->kind = J_CANCEL;
-    j->a = app.job_id;
-    start_job(j);
+    j->kind = kind;
+    j->a = id;
+    if (!start_job(j)) enqueue_job_ctl(kind, id);
+}
+
+static void request_job_ctl(int kind, int id) {
+    if (id <= 0) return;
+    dispatch_job_ctl(kind, id);
+    /* refresh job lists as soon as the control call lands */
+    app.dl_last_poll = 0;
+    app.job_last_poll = 0;
+}
+
+static void request_cancel_job(void) {
+    if (app.job_id > 0) request_job_ctl(J_CANCEL, app.job_id);
+}
+
+static void request_pause_job(int id) {
+    if (id > 0) request_job_ctl(J_PAUSE, id);
+}
+
+static void request_resume_job(int id) {
+    if (id > 0) request_job_ctl(J_RESUME, id);
 }
 
 static void request_opened(int job_id) {
@@ -1040,6 +1202,7 @@ static void consume_job(job_t* j) {
             app.online = 1;
             app.status_fails = 0;
             app.conn_err[0] = 0;
+            int prev_catalog_count = app.catalog_count;
             app.catalog_count = j->s_catalog;
             app.crawling = j->s_crawling;
             app.crawl_page = j->s_cpage;
@@ -1049,16 +1212,14 @@ static void consume_job(job_t* j) {
             app.verifying = j->s_verifying;
             app.verify_pending = j->s_vpending;
             app.catalog_total = j->s_cattotal;
-            /* When the playable count differs from whatever the loaded grid
-               was built with (verification / crawl added games), refresh the
-               sidebar counts and grid. Compared against the last *loaded*
-               total, not the previous poll, so a change inside the throttle
-               window is not lost. */
-            if (app.cats_loaded && app.screen == SCR_CATALOG && !g_job && !job_active_now() &&
-                !app.cat_pending && g_catalog_shown >= 0 && app.catalog_count != g_catalog_shown) {
+            /* New games became playable (verification / crawl added games):
+               refresh sidebar counts and the grid quickly so they show up as
+               the console verifies them instead of after a long wait. */
+            if (app.cats_loaded && app.screen == SCR_CATALOG && !job_active_now() &&
+                !app.cat_pending && prev_catalog_count != app.catalog_count) {
                 static unsigned int last_auto_cat_ms = 0;
                 unsigned int now_ms = SDL_GetTicks();
-                if (last_auto_cat_ms == 0 || now_ms - last_auto_cat_ms > 15000) {
+                if (last_auto_cat_ms == 0 || now_ms - last_auto_cat_ms > 3500) {
                     last_auto_cat_ms = now_ms;
                     request_categories();
                 }
@@ -1090,6 +1251,9 @@ static void consume_job(job_t* j) {
             memcpy(app.cats, j->c_cats, sizeof(category_t) * (size_t)j->c_n);
             app.cats_loaded = 1;
             if (app.cat_sel >= app.ncats) app.cat_sel = 0;
+            /* auto-refresh shouldn't yank the cursor back to the first tile */
+            if (app.screen == SCR_CATALOG && app.n > 0 && app.sel >= 0 && app.sel < app.n)
+                app.reload_keep_id = app.items[app.sel].id;
             trigger_catalog_reload();
             logmsg("categories loaded: %d", app.ncats);
         }
@@ -1105,6 +1269,12 @@ static void consume_job(job_t* j) {
                     g_catalog_shown = j->cat_total;
                     app.offset = 0;
                     app.gen_loaded = j->gen;
+                    if (app.reload_keep_id > 0) {
+                        for (int i = 0; i < app.n; i++) {
+                            if (app.items[i].id == app.reload_keep_id) { app.sel = i; break; }
+                        }
+                        app.reload_keep_id = 0;
+                    }
                     if (app.sel >= app.n) app.sel = app.n > 0 ? app.n - 1 : 0;
                     if (app.sel < 0) app.sel = 0;
                     app.top_row = app.sel / COLS;
@@ -1256,8 +1426,12 @@ static void consume_job(job_t* j) {
         }
     } else if (j->kind == J_OPENED) {
         logmsg("dialog opened reported for job %d", j->a);
-    } else if (j->kind == J_CANCEL) {
-        logmsg("cancel sent for job %d", j->a);
+    } else if (j->kind == J_CANCEL || j->kind == J_PAUSE || j->kind == J_RESUME) {
+        const char* what = j->kind == J_CANCEL ? "cancel" : j->kind == J_PAUSE ? "pause" : "resume";
+        if (j->ok) logmsg("%s sent for job %d", what, j->a);
+        else logmsg("%s failed for job %d: %s", what, j->a, j->err);
+        app.job_last_poll = 0;
+        app.dl_last_poll = 0;
     }
 }
 
@@ -1375,7 +1549,7 @@ static void draw_progress_pill(int x, int y, int w, int h, double frac, uint32_t
 enum {
     BTN_NONE = 0, BTN_CROSS, BTN_CIRCLE, BTN_SQUARE, BTN_TRIANGLE,
     BTN_L1, BTN_R1, BTN_L2, BTN_R2, BTN_OPTIONS, BTN_DPAD,
-    BTN_LSTICK, BTN_RSTICK
+    BTN_LSTICK, BTN_RSTICK, BTN_L3, BTN_R3
 };
 
 typedef struct {
@@ -1388,7 +1562,7 @@ static float button_width(int b, float size) {
     switch (b) {
         case BTN_L1: case BTN_R1: return size * 1.45f;
         case BTN_L2: case BTN_R2: return size * 1.30f;
-        case BTN_OPTIONS: return size * 1.05f;
+        case BTN_OPTIONS: case BTN_L3: case BTN_R3: return size * 1.05f;
         case BTN_NONE: return 0.0f;
         default: return size;
     }
@@ -1488,6 +1662,15 @@ static void draw_glyph(int b, float x, float cy, float size) {
         float stroke = size * 0.07f;
         for (int i = -1; i <= 1; i++)
             ui_line(cx - half, cy + (float)i * size * 0.13f, cx + half, cy + (float)i * size * 0.13f, stroke, ink);
+        return;
+    }
+    if (b == BTN_L3 || b == BTN_R3) {
+        const float h = size * 0.74f;
+        ui_round_rect((int)lroundf(x), (int)lroundf(cy - h * 0.5f), (int)lroundf(w), (int)lroundf(h),
+                      (int)lroundf(h * 0.34f), body);
+        ui_round_rect_outline((int)lroundf(x), (int)lroundf(cy - h * 0.5f), (int)lroundf(w),
+                              (int)lroundf(h), (int)lroundf(h * 0.34f), 1, edge);
+        glyph_text_center(F_TINY, cx, cy, b == BTN_L3 ? "L3" : "R3", ink);
         return;
     }
     /* falls back to a small labelled cap */
@@ -1605,6 +1788,9 @@ static void draw_topbar(void) {
             dl_active = 1;
             snprintf(l1, sizeof l1, "ONLINE  ·  %s GAMES", num);
             snprintf(l2, sizeof l2, "downloading on console  ·  %d%%", (int)(100.0 * app.job_got / app.job_total));
+        } else if (app.job_state[0] && !strcmp(app.job_state, "paused")) {
+            snprintf(l1, sizeof l1, "ONLINE  ·  %s GAMES", num);
+            snprintf(l2, sizeof l2, "download paused  ·  open Downloads to resume or cancel");
         } else {
             snprintf(l1, sizeof l1, "ONLINE  ·  %s GAMES", num);
             if (app.free_known && app.free_bytes > 0) {
@@ -1741,14 +1927,20 @@ static void draw_catalog(void) {
 
     const int mx = 440, mw = 1380;
     const char* cat_name = app.cat_sel < app.ncats ? app.cats[app.cat_sel].name : "All Games";
-    ui_text(F_H1, mx, 120, cat_name, C_TEXT);
-    char num[32], sub[128];
+    char heading[160];
+    if (app.search[0]) snprintf(heading, sizeof heading, "Search: %s", app.search);
+    else snprintf(heading, sizeof heading, "%s", cat_name);
+    ui_text_clip(F_H1, mx, 120, 1120, heading, C_TEXT);
+    char num[32], sub[160];
     fmt_int_commas(app.total, num, sizeof num);
-    if (app.n > 0 && app.n < app.total)
+    if (app.search[0]) {
+        snprintf(sub, sizeof sub, "%s result%s for \"%s\"", num, app.total == 1 ? "" : "s", app.search);
+    } else if (app.n > 0 && app.n < app.total) {
         snprintf(sub, sizeof sub, "%s games  ·  showing %d", num, app.n);
-    else
+    } else {
         snprintf(sub, sizeof sub, "%s games", num);
-    ui_text(F_SM, mx + 2, 184, sub, C_TEXT3);
+    }
+    ui_text_clip(F_SM, mx + 2, 184, 1120, sub, C_TEXT3);
 
     /* sort pill (Triangle cycles) */
     const char* sort_lbl = app.sort_idx == 1 ? "Z → A" : app.sort_idx == 2 ? "NEWEST" : "A → Z";
@@ -1762,16 +1954,29 @@ static void draw_catalog(void) {
         ui_line(cx2 - 6.0f, cy2 - 3.0f, cx2, cy2 + 3.0f, 2.0f, C_TEXT2);
         ui_line(cx2, cy2 + 3.0f, cx2 + 6.0f, cy2 - 3.0f, 2.0f, C_TEXT2);
     }
+    /* search pill (L3 opens the on-screen keyboard) */
+    {
+        int qw = 320, qx = px - qw - 14;
+        ui_round_rect(qx, py, qw, ph, 26, C_FIELD);
+        ui_round_rect_outline(qx, py, qw, ph, 26, 1, 0x22FFFFFFu);
+        ui_ring((float)(qx + 27), (float)(py + ph / 2 - 1), 7.0f, 2.0f, C_TEXT3);
+        ui_line((float)(qx + 32), (float)(py + ph / 2 + 4), (float)(qx + 38), (float)(py + ph / 2 + 10), 2.0f, C_TEXT3);
+        if (app.search[0]) ui_text_clip(F_MED, qx + 52, py + (ph - ui_text_h(F_MED)) / 2 - 1, qw - 72, app.search, C_TEXT);
+        else ui_text(F_SM, qx + 52, py + (ph - ui_text_h(F_SM)) / 2 - 1, "Press L3 to search", C_TEXT3);
+    }
     if (app.cat_pending && app.n > 0)
         ui_text_right(F_SMALL, 1820, 192, "Loading more…", C_TEXT3);
 
-    hint_t hints[5];
+    hint_t hints[8];
     int nh = 0;
 
     if (app.n == 0) {
         if (app.cat_err[0]) {
             ui_text_center(F_TITLE, 960, 470, "Could not load the catalogue", C_TEXT);
             ui_text_center(F_SM, 960, 520, app.cat_err, C_TEXT3);
+        } else if (app.search[0] && app.gen_loaded == app.gen && !app.cat_pending) {
+            ui_text_center(F_H1, 1110, 460, "No games match your search", C_TEXT);
+            ui_text_center(F_SM, 1110, 528, "Press L3 to change or clear the search.", C_TEXT3);
         } else if (app.catalog_count == 0 && app.crawling) {
             ui_text_center(F_H1, 1110, 430, "Building the console catalogue", C_TEXT);
             char line[128];
@@ -1797,6 +2002,7 @@ static void draw_catalog(void) {
         hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Open game"};
         hints[nh++] = (hint_t){BTN_L1, BTN_R1, "Category"};
         hints[nh++] = (hint_t){BTN_TRIANGLE, BTN_NONE, "Sort"};
+        hints[nh++] = (hint_t){BTN_L3, BTN_NONE, "Search"};
         hints[nh++] = (hint_t){BTN_OPTIONS, BTN_NONE, "Library"};
         hints[nh++] = (hint_t){BTN_SQUARE, BTN_NONE, "Downloads"};
         draw_hints(hints, nh);
@@ -1838,6 +2044,8 @@ static void draw_catalog(void) {
                     snprintf(line2, sizeof line2, "Downloading  %d%%", pct);
                 } else if (!strcmp(app.job_state, "extracting"))
                     snprintf(line2, sizeof line2, "Unpacking…");
+                else if (!strcmp(app.job_state, "paused"))
+                    snprintf(line2, sizeof line2, "Paused");
                 l2col = C_TEXT2;
             } else if (it->ready) {
                 snprintf(line2, sizeof line2, "In Eglantine");
@@ -1860,9 +2068,77 @@ static void draw_catalog(void) {
     hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Navigate"};
     hints[nh++] = (hint_t){BTN_L1, BTN_R1, "Category"};
     hints[nh++] = (hint_t){BTN_TRIANGLE, BTN_NONE, "Sort"};
+    hints[nh++] = (hint_t){BTN_L3, BTN_NONE, "Search"};
     hints[nh++] = (hint_t){BTN_OPTIONS, BTN_NONE, "Library"};
     hints[nh++] = (hint_t){BTN_SQUARE, BTN_NONE, "Downloads"};
     draw_hints(hints, nh);
+}
+
+static void draw_search_overlay(void) {
+    ui_rect(0, 0, 1920, 1080, 0xB8050506u);
+    int px = 260, py = 170, pw = 1400, ph = 740;
+    ui_round_rect_grad(px, py, pw, ph, 26, 0xFF1C1C20u, 0xFF101012u);
+    ui_round_rect_outline(px, py, pw, ph, 26, 1, C_LINE);
+
+    ui_text(F_TINY, px + 54, py + 32, "SEARCH GAMES", C_TEXT3);
+    ui_text(F_TITLE, px + 54, py + 52, "Find a game", C_TEXT);
+
+    const int fx = px + 54, fy = py + 102, fw = pw - 108, fh = 64;
+    ui_round_rect(fx, fy, fw, fh, 18, C_FIELD_OPEN);
+    ui_round_rect_outline(fx, fy, fw, fh, 18, 1, 0x30FFFFFFu);
+    if (app.search_edit[0]) {
+        ui_text_clip(F_TITLE, fx + 26, fy + (fh - ui_text_h(F_TITLE)) / 2 - 1, fw - 60, app.search_edit, C_TEXT);
+    } else {
+        ui_text(F_MED, fx + 26, fy + (fh - ui_text_h(F_MED)) / 2 - 1, "Type a game name below", C_MUTED);
+    }
+    if ((SDL_GetTicks() / 500) % 2 == 0 || !app.search_edit[0]) {
+        int qw = app.search_edit[0] ? ui_text_w(F_TITLE, app.search_edit) : 0;
+        int cx = fx + 26 + qw + 3;
+        if (cx > fx + fw - 26) cx = fx + fw - 26;
+        ui_rect(cx, fy + 14, 2, fh - 28, C_WHITE);
+    }
+
+    const int kw = 120, kh = 66, gx = 10, gy = 10;
+    const int grid_w = 10 * kw + 9 * gx;
+    const int kx0 = px + (pw - grid_w) / 2;
+    const int ky0 = py + 196;
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 10; c++) {
+            const char* k = KB_ROWS[r][c];
+            int x = kx0 + c * (kw + gx);
+            int y = ky0 + r * (kh + gy);
+            int sel = (app.search_kr == r && app.search_kc == c);
+            int is_del = !strcmp(k, "DEL");
+            if (sel) ui_round_rect(x - 3, y - 3, kw + 6, kh + 6, 18, 0xFFFFFFFFu);
+            ui_round_rect(x, y, kw, kh, 15, sel ? C_WHITE : (is_del ? 0x22E60012u : C_FIELD));
+            if (!sel) ui_round_rect_outline(x, y, kw, kh, 15, 1, 0x22FFFFFFu);
+            uint32_t col = sel ? C_DARK : (is_del ? C_RED2 : C_TEXT);
+            int tw = ui_text_w(F_MED, k);
+            ui_text(F_MED, x + (kw - tw) / 2, y + (kh - ui_text_h(F_MED)) / 2 - 1, k, col);
+        }
+    }
+
+    const int by = ky0 + 4 * (kh + gy) + 8;
+    const int bw[3] = {600, 290, 380};
+    int bx = kx0;
+    for (int c = 0; c < 3; c++) {
+        int sel = (app.search_kr == 4 && app.search_kc == c);
+        if (sel) ui_round_rect(bx - 3, by - 3, bw[c] + 6, kh + 6, 18, 0xFFFFFFFFu);
+        ui_round_rect(bx, by, bw[c], kh, 15, sel ? C_WHITE : (c == 2 ? 0x2B46D6B0u : C_FIELD));
+        if (!sel) ui_round_rect_outline(bx, by, bw[c], kh, 15, 1, c == 2 ? 0x8046D6B0u : 0x22FFFFFFu);
+        uint32_t col = sel ? C_DARK : (c == 2 ? C_GREEN : C_TEXT);
+        int tw = ui_text_w(F_MED, KB_BOTTOM[c]);
+        ui_text(F_MED, bx + (bw[c] - tw) / 2, by + (kh - ui_text_h(F_MED)) / 2 - 1, KB_BOTTOM[c], col);
+        bx += bw[c] + gx;
+    }
+
+    hint_t hints[] = {
+        {BTN_CROSS, BTN_NONE, "Select"},
+        {BTN_SQUARE, BTN_NONE, "Delete"},
+        {BTN_TRIANGLE, BTN_NONE, "Space"},
+        {BTN_CIRCLE, BTN_NONE, "Close"},
+    };
+    draw_hints(hints, 4);
 }
 
 /* ------------------------------------------------------------------ detail screen */
@@ -1928,6 +2204,7 @@ static void draw_job_panel(int x, int y, int w, int h) {
     if (!strcmp(st, "browser")) accent = C_BLUE;
     else if (!strcmp(st, "downloading")) accent = C_WHITE;
     else if (!strcmp(st, "extracting")) accent = C_AMBER;
+    else if (!strcmp(st, "paused")) accent = C_AMBER;
     else if (!strcmp(st, "done")) accent = C_GREEN;
     else if (!strcmp(st, "failed")) accent = C_RED2;
     else if (!strcmp(st, "cancelled")) accent = C_MUTED;
@@ -1978,11 +2255,24 @@ static void draw_job_panel(int x, int y, int w, int h) {
         fmt_bytes(app.job_total, b, sizeof b);
         snprintf(line, sizeof line, "%s  ·  %s / %s", app.job_saved[0] ? app.job_saved : "Unpacking", a, b);
         ui_text_clip(F_SMALL, tx, y + 132, innerw, line, C_TEXT3);
+    } else if (!strcmp(st, "paused")) {
+        ui_text(F_TITLE, tx, ty, "Paused", C_AMBER);
+        int pct = app.job_total > 0 ? (int)(100.0 * app.job_got / app.job_total) : 0;
+        char pb[32];
+        snprintf(pb, sizeof pb, "%d%%", pct);
+        ui_text_right(F_TITLE, x + w - 32, ty, pb, C_AMBER);
+        draw_progress_pill(tx, y + 106, innerw, 12, app.job_total > 0 ? app.job_got / app.job_total : 0, C_AMBER);
+        char a[32], b[32];
+        fmt_bytes(app.job_got, a, sizeof a);
+        fmt_bytes(app.job_total, b, sizeof b);
+        snprintf(line, sizeof line, "%s  ·  %s / %s  ·  Cross to resume  ·  Circle to cancel",
+                 app.job_saved[0] ? app.job_saved : "Download", a, b);
+        ui_text_clip(F_SMALL, tx, y + 132, innerw, line, C_TEXT3);
     } else if (!strcmp(st, "done")) {
         ui_text(F_TITLE, tx, ty, "In Eglantine", C_GREEN);
         ui_text(F_SM, tx, ty + 44, "Reopen EglantinePS5 and open its Library — the game is there.", C_TEXT2);
         if (app.job_saved[0]) ui_text_clip(F_SMALL, tx, ty + 86, innerw, app.job_saved, C_TEXT3);
-        ui_text(F_SMALL, tx, ty + 116, "Stored in /data/eglantineps5/roms · updates and DLC go to updates.", C_TEXT3);
+        ui_text(F_SMALL, tx, ty + 116, "Games: /data/eglantineps5/roms  ·  Updates & DLC: /data/eglantineps5/updates", C_TEXT3);
     } else if (!strcmp(st, "failed")) {
         ui_text(F_TITLE, tx, ty, "Download failed", C_RED2);
         ui_text_wrap(F_SM, tx, ty + 44, innerw, 2, app.job_err[0] ? app.job_err : app.job_msg, C_TEXT2);
@@ -2085,10 +2375,12 @@ static void draw_detail(void) {
 
     if (app.dialog_active) return;
 
-    hint_t hints[5];
+    hint_t hints[6];
     int nh = 0;
     int active_job = job_active_now();
     if (active_job) {
+        if (!strcmp(app.job_state, "paused"))
+            hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Resume"};
         hints[nh++] = (hint_t){BTN_CIRCLE, BTN_NONE, "Cancel job"};
         hints[nh++] = (hint_t){BTN_OPTIONS, BTN_NONE, "Library"};
         hints[nh++] = (hint_t){BTN_SQUARE, BTN_NONE, "Downloads"};
@@ -2141,27 +2433,28 @@ static void rescan_egl(void) {
     g_egl_upd_n = scan_dir(EGL_UPD, g_egl_upd, 120);
 }
 
-static void draw_library_panel(int x, int y, int w, int h, const char* title,
+static void draw_library_panel(int x, int y, int w, int h, const char* title, const char* path,
                                egl_entry_t* list, int n, const char* empty_t, const char* empty_s) {
     ui_round_rect_grad(x, y, w, h, 20, 0xFF1A1A1Eu, 0xFF101012u);
     ui_round_rect_outline(x, y, w, h, 20, 1, C_LINE);
-    ui_text(F_TINY, x + 30, y + 24, title, C_TEXT3);
+    ui_text(F_TINY, x + 30, y + 22, title, C_TEXT3);
+    ui_text(F_SMALL, x + 30, y + 46, path, C_GREEN);
     char cnt[32];
     snprintf(cnt, sizeof cnt, "%d file%s", n, n == 1 ? "" : "s");
     ui_text_right(F_SMALL, x + w - 30, y + 23, cnt, C_TEXT3);
-    ui_rect(x + 30, y + 58, w - 60, 1, C_LINE2);
+    ui_rect(x + 30, y + 78, w - 60, 1, C_LINE2);
 
     if (n == 0) {
-        ui_circle((float)(x + w / 2), (float)(y + h / 2 - 84), 26.0f, 0x12FFFFFFu);
-        ui_ring((float)(x + w / 2), (float)(y + h / 2 - 84), 26.0f, 2.0f, 0x40FFFFFFu);
-        ui_text_center(F_TITLE, x + w / 2, y + h / 2 - 34, empty_t, C_TEXT2);
-        ui_text_center(F_SM, x + w / 2, y + h / 2 + 10, empty_s, C_TEXT3);
+        ui_circle((float)(x + w / 2), (float)(y + h / 2 - 70), 26.0f, 0x12FFFFFFu);
+        ui_ring((float)(x + w / 2), (float)(y + h / 2 - 70), 26.0f, 2.0f, 0x40FFFFFFu);
+        ui_text_center(F_TITLE, x + w / 2, y + h / 2 - 20, empty_t, C_TEXT2);
+        ui_text_center(F_SM, x + w / 2, y + h / 2 + 24, empty_s, C_TEXT3);
         return;
     }
 
-    int max_rows = (h - 90) / 44;
+    int max_rows = (h - 108) / 44;
     if (max_rows < 1) max_rows = 1;
-    int row = y + 68;
+    int row = y + 88;
     for (int i = 0; i < n && i < max_rows; i++) {
         char sz[32];
         fmt_bytes((double)list[i].size, sz, sizeof sz);
@@ -2181,7 +2474,7 @@ static void draw_library(void) {
     draw_background();
     draw_topbar();
     ui_text(F_H1, 100, 126, "Library", C_TEXT);
-    ui_text(F_SM, 102, 188, "EglantinePS5  ·  /data/eglantineps5", C_TEXT3);
+    ui_text(F_SM, 102, 188, "EglantinePS5  ·  Games: /data/eglantineps5/roms  ·  Updates & DLC: /data/eglantineps5/updates", C_TEXT3);
 
     if (app.free_known && app.free_bytes > 0) {
         char tmp[32], fb[64];
@@ -2208,10 +2501,10 @@ static void draw_library(void) {
         }
     }
 
-    draw_library_panel(100, 256, 850, 700, "GAMES", g_egl_roms, g_egl_roms_n,
+    draw_library_panel(100, 256, 850, 700, "GAMES", EGL_ROMS, g_egl_roms, g_egl_roms_n,
                        "No games yet", "Pick a game in the store and download it.");
-    draw_library_panel(970, 256, 850, 700, "UPDATES & DLC", g_egl_upd, g_egl_upd_n,
-                       "No updates or DLC yet", "They are unpacked here alongside your games.");
+    draw_library_panel(970, 256, 850, 700, "UPDATES & DLC", EGL_UPD, g_egl_upd, g_egl_upd_n,
+                       "No updates or DLC yet", "Updates and DLC are unpacked into this folder.");
 
     hint_t hints[] = {
         {BTN_CIRCLE, BTN_NONE, "Back"},
@@ -2226,6 +2519,7 @@ static void draw_library(void) {
 static uint32_t dl_state_color(const char* st) {
     if (!strcmp(st, "downloading")) return C_WHITE;
     if (!strcmp(st, "extracting")) return C_AMBER;
+    if (!strcmp(st, "paused")) return C_AMBER;
     if (!strcmp(st, "done")) return C_GREEN;
     if (!strcmp(st, "failed")) return C_RED2;
     if (!strcmp(st, "cancelled")) return C_MUTED;
@@ -2237,6 +2531,7 @@ static const char* dl_state_label(const char* st) {
     if (!strcmp(st, "browser")) return "Resolving link";
     if (!strcmp(st, "downloading")) return "Downloading";
     if (!strcmp(st, "extracting")) return "Unpacking";
+    if (!strcmp(st, "paused")) return "Paused";
     if (!strcmp(st, "done")) return "In Eglantine";
     if (!strcmp(st, "failed")) return "Failed";
     if (!strcmp(st, "cancelled")) return "Cancelled";
@@ -2254,16 +2549,17 @@ static void draw_downloads(void) {
         snprintf(sub, sizeof sub, "%d in this session  ·  downloads are resolved and saved straight into EglantinePS5", app.ndl);
     ui_text(F_SM, 102, 188, sub, C_TEXT3);
     if (app.ndl > 0) {
-        int nact = 0, ndone = 0, nfail = 0;
+        int nact = 0, npause = 0, ndone = 0, nfail = 0;
         for (int i = 0; i < app.ndl; i++) {
             const char* st = app.dl[i].state;
             if (!strcmp(st, "done")) ndone++;
             else if (!strcmp(st, "failed")) nfail++;
             else if (!strcmp(st, "cancelled")) continue;
+            else if (!strcmp(st, "paused")) npause++;
             else nact++;
         }
-        char sm[128];
-        snprintf(sm, sizeof sm, "%d active  ·  %d done  ·  %d failed", nact, ndone, nfail);
+        char sm[160];
+        snprintf(sm, sizeof sm, "%d active  ·  %d paused  ·  %d done  ·  %d failed", nact, npause, ndone, nfail);
         ui_text_right(F_SM, 1820, 136, sm, C_TEXT3);
     }
 
@@ -2276,13 +2572,26 @@ static void draw_downloads(void) {
     } else {
         const int x = 100, w = 1720, row_h = 96, gap = 10, y0 = 252;
         const int max_rows = 7;
-        int n = app.ndl < max_rows ? app.ndl : max_rows;
-        for (int i = 0; i < n; i++) {
+        int sel = 0;
+        for (int i = 0; i < app.ndl; i++) {
+            if (app.dl[i].id == app.dl_sel_id) { sel = i; break; }
+        }
+        if (sel >= app.ndl) sel = app.ndl - 1;
+        if (sel < 0) sel = 0;
+        if (app.dl_sel_id != app.dl[sel].id) app.dl_sel_id = app.dl[sel].id;
+        int first = 0;
+        if (sel >= max_rows) first = sel - max_rows + 1;
+        int n = max_rows;
+        if (first + n > app.ndl) n = app.ndl - first;
+        for (int r = 0; r < n; r++) {
+            int i = first + r;
             dl_item_t* d = &app.dl[i];
-            int y = y0 + i * (row_h + gap);
+            int is_sel = (i == sel);
+            int y = y0 + r * (row_h + gap);
             uint32_t accent = dl_state_color(d->state);
-            ui_round_rect_grad(x, y, w, row_h, 18, 0xFF1B1B20u, 0xFF111113u);
-            ui_round_rect_outline(x, y, w, row_h, 18, 1, C_LINE);
+            if (is_sel) draw_focus_glow(x, y, w, row_h, 18);
+            ui_round_rect_grad(x, y, w, row_h, 18, is_sel ? 0xFF23232Au : 0xFF1B1B20u, 0xFF111113u);
+            ui_round_rect_outline(x, y, w, row_h, 18, is_sel ? 2 : 1, is_sel ? 0xFFFFFFFFu : C_LINE);
             ui_round_rect(x + 18, y + 18, 5, row_h - 36, 3, accent);
 
             const char* klabel = "GAME";
@@ -2305,7 +2614,8 @@ static void draw_downloads(void) {
             if (frac > 1) frac = 1;
             int pct = (int)(frac * 100.0 + 0.5);
             char right[96];
-            if (!strcmp(d->state, "downloading") || !strcmp(d->state, "extracting")) snprintf(right, sizeof right, "%d%%", pct);
+            if (!strcmp(d->state, "downloading") || !strcmp(d->state, "extracting") || !strcmp(d->state, "paused"))
+                snprintf(right, sizeof right, "%d%%", pct);
             else if (!strcmp(d->state, "done")) snprintf(right, sizeof right, "Ready");
             else snprintf(right, sizeof right, "%s", dl_state_label(d->state));
             int rw = ui_text_w(F_MED, right);
@@ -2319,6 +2629,10 @@ static void draw_downloads(void) {
             if (!strcmp(d->state, "downloading") || !strcmp(d->state, "extracting")) {
                 uint32_t pc = !strcmp(d->state, "extracting") ? C_AMBER : C_WHITE;
                 draw_progress_pill(bx, by, bw, 8, frac, pc);
+            } else if (!strcmp(d->state, "paused")) {
+                ui_round_rect(bx, by, bw, 8, 4, 0x24FFFFFFu);
+                int fw = (int)((double)bw * frac + 0.5);
+                if (fw > 0) ui_round_rect(bx, by, fw, 8, 4, C_AMBER);
             } else if (!strcmp(d->state, "done")) {
                 draw_progress_pill(bx, by, bw, 8, 1.0, C_GREEN);
             } else {
@@ -2351,6 +2665,12 @@ static void draw_downloads(void) {
                 fmt_bytes(d->got, a, sizeof a);
                 fmt_bytes(d->total, b, sizeof b);
                 snprintf(line, sizeof line, "Unpacking %s  ·  %s / %s", d->saved[0] ? d->saved : "archive", a, b);
+            } else if (!strcmp(d->state, "paused")) {
+                char a[32], b[32];
+                fmt_bytes(d->got, a, sizeof a);
+                fmt_bytes(d->total, b, sizeof b);
+                snprintf(line, sizeof line, "Paused  ·  %s / %s%s%s  ·  Cross to resume  ·  Square to cancel",
+                         a, b, d->host[0] ? "  ·  " : "", d->host);
             } else if (!strcmp(d->state, "done")) {
                 snprintf(line, sizeof line, "%s%s%s", d->saved[0] ? d->saved : "Saved", d->saved[0] ? "  ·  " : "",
                          "in EglantinePS5 — reopen its Library to play");
@@ -2364,18 +2684,31 @@ static void draw_downloads(void) {
             uint32_t lcol = !strcmp(d->state, "failed") ? C_RED2 : C_TEXT3;
             if (line[0]) ui_text_clip(F_SMALL, bx, y + 72, bw, line, lcol);
         }
-        if (app.ndl > max_rows) {
-            char more[64];
-            snprintf(more, sizeof more, "+ %d more from this session", app.ndl - max_rows);
-            ui_text(F_SMALL, x + 8, y0 + max_rows * (row_h + gap) + 2, more, C_TEXT3);
+        if (app.ndl > n || first > 0) {
+            char more[96];
+            snprintf(more, sizeof more, "%d more  ·  D-pad to scroll the list", app.ndl - n);
+            ui_text(F_SMALL, x + 8, y0 + n * (row_h + gap) + 2, more, C_TEXT3);
         }
     }
 
-    hint_t hints[] = {
-        {BTN_CIRCLE, BTN_NONE, "Back"},
-        {BTN_OPTIONS, BTN_NONE, "Library"},
-    };
-    draw_hints(hints, 2);
+    hint_t hints[6];
+    int nh = 0;
+    hints[nh++] = (hint_t){BTN_CIRCLE, BTN_NONE, "Back"};
+    if (app.ndl > 0) {
+        int sel = 0;
+        for (int i = 0; i < app.ndl; i++)
+            if (app.dl[i].id == app.dl_sel_id) { sel = i; break; }
+        const char* st = app.dl[sel].state;
+        if (!strcmp(st, "downloading") || !strcmp(st, "browser"))
+            hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Pause"};
+        else if (!strcmp(st, "paused"))
+            hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Resume"};
+        if (strcmp(st, "done") && strcmp(st, "failed") && strcmp(st, "cancelled"))
+            hints[nh++] = (hint_t){BTN_SQUARE, BTN_NONE, "Cancel"};
+        if (app.ndl > 1) hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Select"};
+    }
+    hints[nh++] = (hint_t){BTN_OPTIONS, BTN_NONE, "Library"};
+    draw_hints(hints, nh);
 }
 
 /* ------------------------------------------------------------------ library / dialog / input logic */
@@ -2408,6 +2741,7 @@ static void handle_catalog_input(void) {
         if (g_hits[PB_X]) { app.screen = SCR_DOWNLOADS; app.dl_last_poll = 0; }
         return;
     }
+    if (g_hits[PB_L3]) { search_open_overlay(); return; }
     int n = app.n;
     if (n > 0) {
         if (g_hits[PB_RIGHT]) { if (app.sel < n - 1) app.sel++; }
@@ -2466,11 +2800,13 @@ static void handle_catalog_input(void) {
     if (g_hits[PB_R1] || g_hits[PB_L1]) {
         if (app.ncats > 0) {
             app.cat_sel = (app.cat_sel + (g_hits[PB_R1] ? 1 : app.ncats - 1)) % app.ncats;
+            app.reload_keep_id = 0;
             trigger_catalog_reload();
         }
     }
     if (g_hits[PB_Y]) {
         app.sort_idx = (app.sort_idx + 1) % 3;
+        app.reload_keep_id = 0;
         trigger_catalog_reload();
     }
     if (g_hits[PB_START]) {
@@ -2483,16 +2819,80 @@ static void handle_catalog_input(void) {
     }
 }
 
+static void handle_search_input(void) {
+    int r = app.search_kr, c = app.search_kc;
+    if (g_hits[PB_LEFT]) { if (c > 0) c--; }
+    if (g_hits[PB_RIGHT]) { int maxc = r < 4 ? 10 : 3; if (c < maxc - 1) c++; }
+    if (g_hits[PB_DOWN]) {
+        if (r < 3) r++;
+        else if (r == 3) { r = 4; c = (c <= 4) ? 0 : (c <= 7) ? 1 : 2; }
+    }
+    if (g_hits[PB_UP]) {
+        if (r == 4) { r = 3; c = (c == 0) ? 2 : (c == 1) ? 6 : 9; }
+        else if (r > 0) r--;
+    }
+    int maxc = r < 4 ? 10 : 3;
+    if (c >= maxc) c = maxc - 1;
+    if (c < 0) c = 0;
+    app.search_kr = r;
+    app.search_kc = c;
+
+    if (g_hits[PB_B]) { search_close(); return; }
+    if (g_hits[PB_X]) { search_backspace(); return; }
+    if (g_hits[PB_Y]) { search_append(" "); return; }
+    if (g_hits[PB_A]) {
+        if (r < 4) {
+            const char* k = KB_ROWS[r][c];
+            if (!strcmp(k, "DEL")) search_backspace();
+            else search_append(k);
+        } else {
+            const char* k = KB_BOTTOM[c];
+            if (!strcmp(k, "SPACE")) search_append(" ");
+            else if (!strcmp(k, "CLEAR")) app.search_edit[0] = 0;
+            else if (!strcmp(k, "SEARCH")) search_apply();
+        }
+    }
+}
+
+static int dl_selected_index(void) {
+    for (int i = 0; i < app.ndl; i++)
+        if (app.dl[i].id == app.dl_sel_id) return i;
+    if (app.ndl > 0) {
+        app.dl_sel_id = app.dl[0].id;
+        return 0;
+    }
+    return -1;
+}
+
 static void handle_downloads_input(void) {
-    if (g_hits[PB_B] || g_hits[PB_X]) { app.screen = SCR_CATALOG; return; }
+    if (g_hits[PB_B]) { app.screen = SCR_CATALOG; return; }
     if (g_hits[PB_START]) { app.screen = SCR_LIBRARY; rescan_egl(); return; }
+    if (app.ndl <= 0) return;
+    int sel = dl_selected_index();
+    if (sel < 0) return;
+    if (g_hits[PB_UP] && sel > 0) { sel--; app.dl_sel_id = app.dl[sel].id; }
+    if (g_hits[PB_DOWN] && sel < app.ndl - 1) { sel++; app.dl_sel_id = app.dl[sel].id; }
+    if (sel < 0 || sel >= app.ndl) return;
+    dl_item_t* d = &app.dl[sel];
+    if (g_hits[PB_A]) {
+        if (!strcmp(d->state, "downloading") || !strcmp(d->state, "browser"))
+            request_pause_job(d->id);
+        else if (!strcmp(d->state, "paused"))
+            request_resume_job(d->id);
+    }
+    if (g_hits[PB_X]) {
+        if (strcmp(d->state, "done") && strcmp(d->state, "failed") && strcmp(d->state, "cancelled"))
+            request_job_ctl(J_CANCEL, d->id);
+    }
 }
 
 static void handle_detail_input(void) {
     if (app.dialog_active) return; /* the browser overlay owns the controller */
     if (g_hits[PB_X]) { app.screen = SCR_DOWNLOADS; app.dl_last_poll = 0; return; }
     if (g_hits[PB_B]) {
-        if (app.job_state[0] && !job_terminal(app.job_state) && app.job_id > 0 && !g_job) {
+        /* Circle always cancels an active job, even if a background request is
+           currently in flight (the control call is queued until the slot frees). */
+        if (job_active_now()) {
             request_cancel_job();
             return;
         }
@@ -2508,6 +2908,10 @@ static void handle_detail_input(void) {
     if (g_hits[PB_A]) {
         if (app.autotest_mode) return;
         if (!app.online) { request_status(); return; }
+        if (job_active_now()) {
+            if (!strcmp(app.job_state, "paused")) request_resume_job(app.job_id);
+            return;
+        }
         if (g_job) return;
         if (app.job_state[0] && !job_terminal(app.job_state)) return;
         if (app.d.nopts == 0) {
@@ -2651,6 +3055,8 @@ int main(void) {
     if (app.autotest_url[0]) logmsg("autotest url: %s", app.autotest_url);
 
     if (ui_init() != 0) { logmsg("ui_init failed"); return 1; }
+    if (audio_init() != 0) logmsg("audio: disabled (%s)", SDL_GetError());
+    else logmsg("audio: chill soundtrack playing");
     pad_open();
     logmsg("entering main loop");
 
@@ -2673,6 +3079,14 @@ int main(void) {
             __sync_synchronize();
             consume_job(done_job);
             free(done_job);
+        }
+
+        /* ---- queued pause/resume/cancel actions ---- */
+        while (!g_job && app.ctl_q_head != app.ctl_q_tail) {
+            int k = app.ctl_q_kind[app.ctl_q_head];
+            int id = app.ctl_q_id[app.ctl_q_head];
+            app.ctl_q_head = (app.ctl_q_head + 1) % 8;
+            dispatch_job_ctl(k, id);
         }
 
         /* ---- service heartbeat + auto start ---- */
@@ -2741,7 +3155,8 @@ int main(void) {
 
         /* ---- input ---- */
         if (!app.dialog_active) {
-            if (app.screen == SCR_CATALOG) handle_catalog_input();
+            if (app.search_open) handle_search_input();
+            else if (app.screen == SCR_CATALOG) handle_catalog_input();
             else if (app.screen == SCR_DETAIL) handle_detail_input();
             else if (app.screen == SCR_DOWNLOADS) handle_downloads_input();
             else handle_library_input();
@@ -2760,6 +3175,7 @@ int main(void) {
         else if (app.screen == SCR_DETAIL) draw_detail();
         else if (app.screen == SCR_DOWNLOADS) draw_downloads();
         else draw_library();
+        if (app.search_open) draw_search_overlay();
         {
             /* quick fade-in when the screen changes */
             double fdt = now_sec() - fade_t0;
@@ -2776,6 +3192,7 @@ int main(void) {
 
     logmsg("shutting down");
     cover_clear_all();
+    audio_shutdown();
     ui_shutdown();
     return 0;
 }

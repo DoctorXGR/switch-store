@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.5.0-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.7.0-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99420-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -46,9 +46,64 @@ pages and files you ask it to, on your own network.
 
 ## Native PS5 app (`native/`)
 
-> **v2.5.0 — five sources, ~3,900 playable games, fancier UI.** Fully
-> console-only: no PC helper, no PC server, no browser dialog and no
+> **v2.7.0 — pause / resume / cancel downloads, Downloads navigation, exact library paths.**
+> Fully console-only: the app talks only to `127.0.0.1:34279`; the bundled
+> `switchd.elf` fetches the public sources and unpacks everything on the console.
+> Nothing is fetched from a PC.
+> - **Downloads screen is now interactive.** D-pad / left stick selects any job
+>   in the list (the list scrolls with your selection); **Cross pauses** a
+>   running job or **resumes** a paused one; **Square cancels** the selected job.
+>   The summary shows active / paused / done / failed and the selected row is
+>   highlighted.
+> - **Real pause/resume/cancel in the console service.** New
+>   `POST /api/pause/<id>` and `POST /api/resume/<id>` alongside
+>   `POST /api/cancel/<id>`. Pausing aborts the transfer cleanly while keeping
+>   the `.part` file; resuming continues from the saved byte offset with an
+>   HTTP Range request. Cancel deletes the partial file and never writes
+>   anything into Eglantine's folders. Several downloads can run side by side.
+> - **Circle to cancel actually cancels.** On the game detail screen Circle used
+>   to be dropped whenever a background status/poll request was in flight, so
+>   it fell through to "Back" while the download kept running. Control calls are
+>   now queued and always dispatched; Circle keeps you on the detail screen and
+>   cancels the active job. While a job is paused, Cross resumes it from the
+>   detail screen too.
+> - **Exact paths visible in Library.** The Library header and each panel now
+>   show the real folders: games in `/data/eglantineps5/roms`, updates and DLC
+>   in `/data/eglantineps5/updates`. The detail "In Eglantine" panel spells out
+>   both paths as well.
+> - **Console-only check.** No PC/LAN host is baked into the title or service:
+>   the SDL app only speaks loopback HTTP to `127.0.0.1:34279`, and `switchd`
+>   only contacts the public catalogue/download hosts. Multiple downloads,
+>   pause → resume (Range continuation), cancel while downloading, cancel while
+>   paused, update-DLC zip unpack and terminal-state rejection are covered by
+>   host tests against the bundled service.
+
+> **v2.6.0 — search, faster catalogue, soundtrack and the SSL download fix.**
+> Fully console-only: no PC helper, no PC server, no browser dialog and no
 > firmware-specific kernel work.
+> - **Downloads fixed on firmware 12.20 (and others).** OpenSSL 3.5.x takes
+>   `pthread_rwlock_*` for every `SSL_CTX`; on the console libkernel's rwlock
+>   init starts failing after a while and every new HTTPS handshake dies as
+>   curl `SSL connect error (HTTP 0)`. `switchd` now links an in-process
+>   atomic rwlock shim (`--wrap=pthread_rwlock_*`) so OpenSSL never touches
+>   libkernel for locks. Download retries and error logging are also better.
+> - **Catalogue + link verification much faster.** Source pages are crawled in
+>   parallel (10 workers) and the WP-REST sources (dlarchive, nswitchroms,
+>   romsns, romsswitch) are verified in batches of 100 posts per request
+>   instead of one request per game; romslab verification runs 16 workers.
+>   Live host run: full cold crawl + 12,178 checks → 3,918 playable in ~84 s
+>   (it used to take 10+ minutes). The grid refreshes every ~3.5 s while
+>   games are being verified and keeps your selection.
+> - **Search.** Press **L3** (or `/` / `f` on a keyboard) on the Store screen
+>   for the on-screen keyboard: type a name, pick SEARCH, and the catalogue
+>   filters server-side (`/api/catalog?q=`). Square deletes, Triangle adds a
+>   space, Circle closes. Category counts stay intact; clearing the search
+>   (`L3` → CLEAR → SEARCH) returns to the normal grid.
+> - **Chill soundtrack.** An original, procedurally synthesised ambient
+>   soundtrack (pads, sub bass, plucked pentatonic melody with echo) plays
+>   when the app is open — no audio files, nothing copyrighted.
+
+> **v2.5.0 — five sources, ~3,900 playable games, fancier UI.**
 
 - **Self-contained.** `switchd.elf` ships with libcurl + OpenSSL + libarchive +
   SQLite. The SDL app starts it automatically by streaming the ELF to the
@@ -111,16 +166,22 @@ pages and files you ask it to, on your own network.
 
 ### Controls (DualSense)
 
-| Input | Catalogue | Game detail | Active job |
-| --- | --- | --- | --- |
-| D-pad / left stick | move | move between download options | – |
-| L2 / R2 | jump a row | – | – |
-| Cross | open game | start download of the selected option | – |
-| Circle | – | back (cancels a running job first) | cancel |
-| L1 / R1 | previous / next category | – | – |
-| Triangle | cycle sort (A→Z · Z→A · NEWEST) | – | – |
-| Options | Library (Eglantine files) | Library | Library |
-| Square | Downloads window | Downloads window | Downloads window |
+| Input | Catalogue | Game detail | Downloads | Active job |
+| --- | --- | --- | --- | --- |
+| D-pad / left stick | move | move between download options | select / scroll jobs | – |
+| L2 / R2 | jump a row | – | – | – |
+| Cross | open game | start download; resume when paused | pause / resume selected job | resume when paused |
+| Circle | – | back, or cancel the active job while it runs | back | cancel job |
+| Square | Downloads window | Downloads window | cancel selected job | Downloads window |
+| L1 / R1 | previous / next category | – | – | – |
+| Triangle | cycle sort (A→Z · Z→A · NEWEST) | – | – | – |
+| Options | Library (Eglantine files) | Library | Library | Library |
+| L3 (left stick click) | Search (on-screen keyboard) | – | – | – |
+
+Search overlay: D-pad moves over the on-screen keys, Cross selects, Square
+deletes the last character, Triangle adds a space, Circle closes. A USB or
+desktop keyboard can type directly; Enter applies, Backspace deletes, Esc
+closes.
 
 ### Build from source
 
@@ -220,6 +281,12 @@ GET /assets/romm/resources/covers/<file>
 
 Verified on a real PS5 (firmware 13.60):
 
+- v2.7.0 app boots ("Switch Store 2.7.0 booting"), bundled service reports
+  2.7.0, catalogue loads 3,919 playable games
+- v2.7.0 live dlarchive download on console: paused at 236,256 bytes → state
+  `paused` with byte counter frozen for 1.5 s (`.part` kept) → resumed and
+  advanced to 676,702 bytes → cancelled; `/api/library` still 0 files (no
+  partial or cancelled file reached `/data/eglantineps5/roms`)
 - v2.4.0 app boots, service reports 2.4.0, catalogue migration/purge runs
 - synthetic game zip → `/data/eglantineps5/roms/*.nsp`; update zip →
   `/data/eglantineps5/updates/*.nsp`; direct `.nsp` → `roms/`; downloads folder
@@ -244,11 +311,37 @@ sources):
   ranged content request
 - storefront in a real browser
 
-Not verified: the v2.5.0 app UI and a live full-size game download on the
-console (the console was offline when v2.5.0 was built; the link-resolve,
-download and unpack steps were exercised on the host build instead). A live
-romslab FileKeeper game download on the console was also never exercised end to
-end (resolve and unpack were each exercised separately).
+Host-verified for v2.6.0 (daemon built from the same `switchd.c` against the
+live sources):
+
+- full cold crawl + verification of all five sources: 12,178 indexed →
+  3,918 playable in ~84 s; games start appearing ~3 s after launch
+- search (`/api/catalog?q=zelda` → 27 matches, `/api/catalog?q=mario` → 62)
+- batch API: 100 posts with full content per request for dlarchive,
+  nswitchroms, romsns and romsswitch; detail caches written for all of them
+- the generated soundtrack (32 s test render: peak 0.24, RMS 0.058, no
+  clipping)
+
+Host-verified for v2.7.0 (`switchd` built from the same `switchd.c` with a
+local HTTP fixture server):
+
+- download → pause at ~49 KB → confirm state `paused` and byte counter frozen
+  while the `.part` file is kept → resume → complete to
+  `/data/eglantineps5/roms/*.nsp`
+- concurrent game + update jobs run side by side; update zip unpacked to
+  `/data/eglantineps5/updates/*.nsp`; downloads folder emptied
+- cancel while downloading → `cancelled`, `.part` removed, no file reaches
+  `roms/`; cancel while paused → same cleanup; pause on a terminal job is
+  rejected
+- API endpoints: `POST /api/pause/<id>`, `POST /api/resume/<id>`,
+  `POST /api/cancel/<id>`
+
+Not verified on a console yet: the full v2.6.0 title UI (search overlay and
+soundtrack through PS5 SDL audio were build/host-tested only), and a full
+download completing on firmware 12.20 with the new rwlock shim — the previous
+`SSL connect error (HTTP 0)` on 12.20 was the OpenSSL/libkernel rwlock failure
+that release removes. The v2.7.0 build is deployed on the console and its
+pause/resume/cancel path is verified there (see above).
 
 ## Things that will bite
 
@@ -272,10 +365,14 @@ end (resolve and unpack were each exercised separately).
 - **Some dlarchive covers are AVIF.** The SDL image decoder ships PNG/JPG/WEBP,
   so those few fall back to the letter placeholder (the app remembers and does
   not re-request them).
-- **Never launch a second download while another job is active** — the service
-  cancels the previous job and serialises jobs.
+- **Several downloads can run at once** (v2.7.0). Each job has its own thread
+  and `job<id>.part`; pause keeps the partial file and resume continues it with
+  a Range request. Pause is only meaningful while resolving/downloading; an
+  unpacking job can be cancelled but not paused.
 - **Legacy PC link resolver:** `lib/datanodes-resolver.mjs` drives a hidden Edge
   over CDP (`POST /api/datanodes/resolve`); it is not needed by the native app.
+  The native app and `switchd` never contact the PC — the app only talks to
+  `127.0.0.1:34279` on the console.
 
 ## Credits & license
 

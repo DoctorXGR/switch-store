@@ -17,6 +17,64 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.7.0 changes
+
+- **Interactive Downloads screen.** D-pad / left stick selects any job, the
+  list scrolls with the selection, Cross pauses/resumes the selected job and
+  Square cancels it. The selected row is highlighted; the header counts
+  active · paused · done · failed.
+- **Pause / resume / cancel in `switchd`.** New `POST /api/pause/<id>` and
+  `POST /api/resume/<id>` endpoints (plus the existing `/api/cancel/<id>`).
+  `job_t` gained a `paused` flag and `JS_PAUSED` state. Pausing aborts the
+  active curl transfer via its progress/write callbacks, keeps
+  `downloads/job<id>.part` intact and waits; resuming reuses the part file with
+  an HTTP `Range: bytes=<have>-` request. Cancel unlinks the part file and
+  never touches Eglantine's folders. Pause is rejected while unpacking; cancel
+  works during download, resolve, pause and unpack.
+- **Circle-to-cancel fixed.** All pause/resume/cancel requests go through a
+  small queued control dispatcher in `main.c` (`dispatch_job_ctl`), so they are
+  never dropped when a background status/cover/poll call holds the single
+  request slot. Circle on the detail screen now always cancels the active job
+  and stays on the detail screen; when a job is paused, Cross resumes it there.
+- **Multiple concurrent downloads.** `create_job` no longer cancels older
+  active jobs; each job has its own thread and part file (up to 12 slots).
+- **Exact library paths.** Library header lists games
+  `/data/eglantineps5/roms` and updates/DLC `/data/eglantineps5/updates`; each
+  panel shows its folder in green; the detail "In Eglantine" panel lists both
+  full paths.
+- **Console-only confirmed.** The SDL app only contacts `127.0.0.1:34279`; the
+  service only contacts the public sources. Host tests cover pause/resume with
+  Range continuation, cancel while downloading/paused, concurrent jobs and
+  update-zip unpacking.
+
+## v2.6.0 changes
+
+- **SSL download fix (firmware 12.20 et al.).** OpenSSL 3.5.x allocates a
+  `pthread_rwlock` per `SSL_CTX`. On the console libkernel's
+  `pthread_rwlock_init` starts failing after a crawl/verify workload, after
+  which every new HTTPS handshake fails as **`SSL connect error` (HTTP 0)**.
+  `service/rwlock_shim.c` + `-Wl,--wrap=pthread_rwlock_*` replace those
+  calls with an atomic in-process rwlock stored in the `pthread_rwlock_t`
+  word itself; libkernel is never called. Download attempts got a curl error
+  buffer (logged to `service.log`), four attempts with backoff, and reusable
+  connection handles elsewhere.
+- **Faster catalogue + link resolution.** Crawling is parallel (`CRAWL_WORKERS`
+  = 10; romslab starts within seconds, other sources are queued while it
+  runs). Verification uses 16 workers: the four WP-REST sources are checked
+  in **batches of 100 posts per request** (`?include=...&_fields=id,content`),
+  romslab pages are checked concurrently without the old per-game sleep.
+  Host run: 12,178 indexed → 3,918 playable in ~84 s cold (was 10+ min).
+  The UI refreshes the grid every ~3.5 s while verification runs and keeps
+  the selected tile.
+- **Search.** L3 on the Store screen opens an on-screen keyboard overlay
+  (`KB_ROWS`, `handle_search_input`, `draw_search_overlay`). Applied queries
+  hit `/api/catalog?q=`; Square deletes, Triangle adds a space, Circle
+  closes; physical keyboards type directly. Clearing returns to the grid.
+- **Chill soundtrack.** `src/audio.c` synthesises an original loop in the
+  SDL audio callback (D-major ambient pads, sub bass, pentatonic pluck with
+  feedback echo, air noise, light vinyl crackle). No samples, nothing
+  copyrighted; fails silently if SDL audio cannot open.
+
 ## v2.5.0 changes
 
 - **Four more sources, five in total.** Global game ids are
@@ -115,16 +173,22 @@ console and unpacks it into EglantinePS5's folders.
 
 ## Controls (DualSense)
 
-| Input | Catalogue | Game detail | Active job |
-| --- | --- | --- | --- |
-| D-pad / left stick | move | move between download options | – |
-| L2 / R2 | jump a row | – | – |
-| Cross | open game | start download of the selected option | – |
-| Circle | – | back (cancels a running job first) | cancel |
-| L1 / R1 | previous / next category | – | – |
-| Triangle | cycle sort (A→Z · Z→A · NEWEST) | – | – |
-| Options | Library (Eglantine files) | Library | Library |
-| Square | Downloads window | Downloads window | Downloads window |
+| Input | Catalogue | Game detail | Downloads | Active job |
+| --- | --- | --- | --- | --- |
+| D-pad / left stick | move | move between download options | select / scroll jobs | – |
+| L2 / R2 | jump a row | – | – | – |
+| Cross | open game | start download; resume when paused | pause / resume selected job | resume when paused |
+| Circle | – | back, or cancel the active job while it runs | back | cancel |
+| Square | Downloads window | Downloads window | cancel selected job | Downloads window |
+| L1 / R1 | previous / next category | – | – | – |
+| Triangle | cycle sort (A→Z · Z→A · NEWEST) | – | – | – |
+| Options | Library (Eglantine files) | Library | Library | Library |
+| L3 | Search overlay (on-screen keyboard) | – | – | – |
+
+Search overlay: D-pad moves between keys, Cross selects, Square deletes,
+Triangle adds a space, Circle closes; `SEARCH` applies the filter,
+`CLEAR` empties the field. A physical keyboard types directly (Enter apply,
+Backspace delete, Esc close).
 
 ## Build & deploy
 
@@ -182,12 +246,14 @@ src/net.c/.h        plain HTTP/1.1 over BSD sockets for the loopback service
 src/json.c/.h       tiny JSON parser
 src/compat.c        libiconv pass-through + keyboard/IME no-ops
 src/app_heap.c      128 MiB malloc space wrapper
+src/audio.c/.h      procedural chill soundtrack (SDL audio callback)
 src/fonts.h         embedded Segoe UI fonts
 
 service/switchd.c   service: HTTP API, catalogue crawl, post parser, jobs,
                     libcurl download, extraction orchestration, library
 service/extract.c   libarchive unpacker (only ROM files are written out)
 service/cookies.c   reads PS5 WebKit NKCookie.jar.db via sqlite3
+service/rwlock_shim.c  atomic pthread_rwlock replacement for OpenSSL 3.5.x
 service/vendor/     cJSON, SQLite amalgamation, Mozilla CA bundle
 ```
 
@@ -201,7 +267,8 @@ service/vendor/     cJSON, SQLite amalgamation, Mozilla CA bundle
   `/api/job/<id>`, `/api/library`, `/api/shutdown`).
 - Log on the console: `/data/eglantineps5/switchstore.log` (app) and
   `/data/switchstore/service.log` (service).
-- Never launch a second download while another job is active: the service
-  cancels the previous job and serialises jobs.
+- Multiple downloads can run at once (v2.7.0). Each job owns its thread and
+  `downloads/job<id>.part`; pause keeps the part file and resume continues with
+  an HTTP Range request. Pause is rejected during unpacking (cancel still works).
 - EglantinePS5 itself still needs `prod.keys` and firmware dumped from your own
   console; encrypted `.nsp`/`.xci` will not boot without them.

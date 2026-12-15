@@ -35,7 +35,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.5.0"
+#define SVC_VERSION "2.7.0"
 #define ROMSLAB "https://romslab.com"
 /* nswvault.com (1Fichier) was dropped in 2.4.0: 1Fichier's free downloads
    are per-IP rate limited ("you must wait N minutes", 10-60+ min), which
@@ -60,6 +60,11 @@ enum { SRC_ROMSLAB = 0, SRC_DLARCHIVE = 1, SRC_NSWITCHROMS = 2, SRC_ROMSNS = 3, 
 #define SITE_ROMSNS "https://romsns.net"
 #define SITE_ROMSSWITCH "https://romsswitch.com"
 #define UA_CHROME "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+/* Hostinger's hcdn (romsswitch.com) answers WP REST requests that have no
+   browser-like Accept header with a 403 "Just a moment..." bot check, so
+   always send one. */
+#define ACCEPT_HDR "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+#define ACCEPT_LANG_HDR "Accept-Language: en-US,en;q=0.9"
 
 /* ------------------------------------------------------------------ util */
 
@@ -226,18 +231,82 @@ static size_t mem_write(char* d, size_t a, size_t b, void* u) {
     return n;
 }
 
+static pthread_once_t g_accept_once = PTHREAD_ONCE_INIT;
+static struct curl_slist* g_accept_hdr = NULL;
+static void accept_hdr_init(void) {
+    g_accept_hdr = curl_slist_append(g_accept_hdr, ACCEPT_HDR);
+    g_accept_hdr = curl_slist_append(g_accept_hdr, ACCEPT_LANG_HDR);
+}
+
 static void curl_common(CURL* c, int timeout) {
     struct curl_blob blob = {(void*)orbit_ca_pem, orbit_ca_pem_len, CURL_BLOB_COPY};
     curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &blob);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(c, CURLOPT_USERAGENT, UA_CHROME);
+    pthread_once(&g_accept_once, accept_hdr_init);
+    if (g_accept_hdr) curl_easy_setopt(c, CURLOPT_HTTPHEADER, g_accept_hdr);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, (long)timeout);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 8L);
     curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(c, CURLOPT_MAXCONNECTS, 24L);
+    curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
+}
+
+/* Reusable easy-handle pool: covers and API calls keep their HTTP keep-alive
+   connections (and TLS sessions) alive between requests instead of opening a
+   fresh handshake for every cover. */
+#define CURL_POOL_N 12
+static CURL* g_curl_pool[CURL_POOL_N];
+static unsigned char g_curl_pool_used[CURL_POOL_N];
+static pthread_mutex_t g_curl_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static CURL* curl_pool_acquire(void) {
+    CURL* c = NULL;
+    pthread_mutex_lock(&g_curl_pool_lock);
+    for (int i = 0; i < CURL_POOL_N; i++) {
+        if (g_curl_pool[i] && !g_curl_pool_used[i]) {
+            g_curl_pool_used[i] = 1;
+            c = g_curl_pool[i];
+            break;
+        }
+    }
+    if (!c) {
+        for (int i = 0; i < CURL_POOL_N; i++) {
+            if (!g_curl_pool[i]) {
+                c = curl_easy_init();
+                if (c) {
+                    curl_common(c, 30);
+                    g_curl_pool[i] = c;
+                    g_curl_pool_used[i] = 1;
+                }
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_curl_pool_lock);
+    if (!c) {
+        c = curl_easy_init();
+        if (c) curl_common(c, 30);
+    }
+    return c;
+}
+
+static void curl_pool_release(CURL* c) {
+    if (!c) return;
+    pthread_mutex_lock(&g_curl_pool_lock);
+    for (int i = 0; i < CURL_POOL_N; i++) {
+        if (g_curl_pool[i] == c) {
+            g_curl_pool_used[i] = 0;
+            pthread_mutex_unlock(&g_curl_pool_lock);
+            return;
+        }
+    }
+    pthread_mutex_unlock(&g_curl_pool_lock);
+    curl_easy_cleanup(c); /* pool was full: this handle was temporary */
 }
 
 /* GET a URL into memory. Returns 0 on transport success (check *status). */
@@ -245,23 +314,27 @@ static int curl_get_mem(const char* url, char** out, size_t* outlen, long* statu
     *out = NULL;
     if (outlen) *outlen = 0;
     if (status) *status = 0;
-    CURL* c = curl_easy_init();
+    CURL* c = curl_pool_acquire();
     if (!c) return -1;
     membuf_t m;
     memset(&m, 0, sizeof m);
     m.max = maxbytes ? maxbytes : 32 * 1024 * 1024;
     m.data = malloc(16384);
-    if (!m.data) { curl_easy_cleanup(c); return -1; }
+    if (!m.data) { curl_pool_release(c); return -1; }
     m.cap = 16384;
     m.data[0] = 0;
-    curl_common(c, timeout);
+    char ebuf[CURL_ERROR_SIZE];
+    ebuf[0] = 0;
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, (long)timeout);
     curl_easy_setopt(c, CURLOPT_URL, url);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, ebuf);
     CURLcode rc = curl_easy_perform(c);
     long st = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
-    curl_easy_cleanup(c);
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, NULL);
+    curl_pool_release(c);
     if (status) *status = st;
     if (rc != CURLE_OK) {
         free(m.data);
@@ -290,11 +363,15 @@ static vcurl_t* vcurl_new(void) {
     curl_easy_setopt(v->c, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(v->c, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(v->c, CURLOPT_USERAGENT, UA_CHROME);
+    pthread_once(&g_accept_once, accept_hdr_init);
+    if (g_accept_hdr) curl_easy_setopt(v->c, CURLOPT_HTTPHEADER, g_accept_hdr);
     curl_easy_setopt(v->c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(v->c, CURLOPT_CONNECTTIMEOUT, 8L);
     curl_easy_setopt(v->c, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(v->c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(v->c, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(v->c, CURLOPT_MAXCONNECTS, 24L);
+    curl_easy_setopt(v->c, CURLOPT_TCP_KEEPALIVE, 1L);
     v->m.max = 32 * 1024 * 1024;
     v->m.data = malloc(32768);
     if (!v->m.data) { curl_easy_cleanup(v->c); free(v); return NULL; }
@@ -1130,6 +1207,90 @@ static void crawl_wp_games_page(const char* base, int src, int page, const catma
     cJSON_Delete(root);
 }
 
+/* Parallel crawl queue: every source page is one job, fetched by a small
+   pool of workers instead of one-by-one (a romslab page takes several seconds
+   on its own, so serial crawling was the main first-launch bottleneck). */
+typedef struct {
+    int kind; /* 0 romslab, 1 dlarchive, 2..4 web sources */
+    int page;
+} crawl_job_t;
+
+#define CRAWL_JOBS_MAX 600
+#define CRAWL_WORKERS 10
+static crawl_job_t g_cjobs[CRAWL_JOBS_MAX];
+static int g_ncjobs, g_cjob_next, g_cpages_done;
+static volatile int g_crawl_enqueue_done;
+static pthread_mutex_t g_cjob_lock = PTHREAD_MUTEX_INITIALIZER;
+static catmap_t g_web_cm[3];
+static int g_crawl_quick;
+static const char* const g_web_bases[3] = {SITE_NSWITCHROMS, SITE_ROMSNS, SITE_ROMSSWITCH};
+static const int g_web_srcs[3] = {SRC_NSWITCHROMS, SRC_ROMSNS, SRC_ROMSSWITCH};
+/* Total pages per crawl kind (0 romslab, 1 dlarchive, 2..4 web sources), so a
+   quick refresh can keep paging through a source while it is still finding
+   new posts (a source the catalogue has never seen catches up in one pass). */
+static volatile int g_src_kind_pages[5];
+
+static void crawl_queue_add(int kind, int page) {
+    pthread_mutex_lock(&g_cjob_lock);
+    if (g_ncjobs < CRAWL_JOBS_MAX) {
+        g_cjobs[g_ncjobs].kind = kind;
+        g_cjobs[g_ncjobs].page = page;
+        g_ncjobs++;
+    }
+    pthread_mutex_unlock(&g_cjob_lock);
+}
+
+static void* crawl_worker(void* arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_cjob_lock);
+        int have = g_cjob_next < g_ncjobs;
+        crawl_job_t job;
+        if (have) job = g_cjobs[g_cjob_next++];
+        int done = g_crawl_enqueue_done;
+        pthread_mutex_unlock(&g_cjob_lock);
+        if (!have) {
+            if (done) break;
+            usleep(50000);
+            continue;
+        }
+        if (g_crawl_err[0]) continue;
+        int added = 0;
+        int p = 0, t = 0;
+        if (job.kind == 0) crawl_page(job.page, &p, &t, &added, g_crawl_quick);
+        else if (job.kind == 1) crawl_dlarchive_page(job.page, &added);
+        else crawl_wp_games_page(g_web_bases[job.kind - 2], g_web_srcs[job.kind - 2], job.page,
+                                 &g_web_cm[job.kind - 2], &added);
+        pthread_mutex_lock(&g_cat_lock);
+        g_cpages_done++;
+        g_crawl_page = g_cpages_done;
+        int count = g_ngames;
+        if (g_cpages_done % 10 == 0) save_catalog_locked();
+        pthread_mutex_unlock(&g_cat_lock);
+        const char* lbl = job.kind == 0 ? "romslab" : job.kind == 1 ? "dlarchive"
+                          : src_label(g_web_srcs[job.kind - 2]);
+        slog("crawl %s page %d: +%d (%d games)", lbl, job.page, added, count);
+        if (g_crawl_quick && added >= 25) {
+            pthread_mutex_lock(&g_cjob_lock);
+            int npages = g_src_kind_pages[job.kind];
+            int next = job.page + 1;
+            int queued = 0;
+            if (next <= npages && next <= 60) {
+                for (int i = 0; i < g_ncjobs; i++)
+                    if (g_cjobs[i].kind == job.kind && g_cjobs[i].page == next) { queued = 1; break; }
+                if (!queued && g_ncjobs < CRAWL_JOBS_MAX) {
+                    g_cjobs[g_ncjobs].kind = job.kind;
+                    g_cjobs[g_ncjobs].page = next;
+                    g_ncjobs++;
+                    g_crawl_pages = g_ncjobs;
+                }
+            }
+            pthread_mutex_unlock(&g_cjob_lock);
+        }
+    }
+    return NULL;
+}
+
 static void* crawl_thread(void* arg) {
     (void)arg;
     g_crawling = 1;
@@ -1139,17 +1300,41 @@ static void* crawl_thread(void* arg) {
     existing = g_ngames;
     pthread_mutex_unlock(&g_cat_lock);
     int quick = existing > 0;
+    g_crawl_quick = quick;
     slog("crawl start (%s, %d cached)", quick ? "refresh" : "full", existing);
 
+    g_ncjobs = 0;
+    g_cjob_next = 0;
+    g_cpages_done = 0;
+    g_crawl_page = 0;
+    g_crawl_enqueue_done = 0;
+
+    /* 1. romslab first: with its page count known, workers start crawling
+       right away so games appear on screen within seconds. */
     wp_totals_t wt;
     probe_wp_totals(&wt);
     int rs_total = (int)wt.total;
     int rs_pages = rs_total > 0 ? (rs_total + 99) / 100 : (quick ? 3 : 101);
+    g_src_kind_pages[0] = rs_pages;
+    int rs_n = quick ? (rs_pages < 2 ? rs_pages : 2) : rs_pages;
+    for (int page = 1; page <= rs_n; page++) crawl_queue_add(0, page);
+    g_crawl_total = rs_total;
+    g_crawl_pages = g_ncjobs > 0 ? g_ncjobs : 1;
+
+    pthread_t th[CRAWL_WORKERS];
+    int nth = 0;
+    for (int i = 0; i < CRAWL_WORKERS; i++) {
+        if (pthread_create(&th[i], NULL, crawl_worker, NULL) == 0) nth++;
+        else break;
+    }
+
+    /* 2. while romslab is being fetched, probe and queue the other sources
+       (their genre maps are loaded first). */
     probe_wp_totals_url(DLARCHIVE "/wp-json/wp/v2/roms?per_page=1&_fields=id", &wt);
     int dl_total = (int)wt.total;
     int dl_pages = dl_total > 0 ? (dl_total + 99) / 100 : 0;
+    g_src_kind_pages[1] = dl_pages;
     const char* web_base[3] = {SITE_NSWITCHROMS, SITE_ROMSNS, SITE_ROMSSWITCH};
-    const int web_src[3] = {SRC_NSWITCHROMS, SRC_ROMSNS, SRC_ROMSSWITCH};
     int web_total[3] = {0, 0, 0};
     int web_pages[3] = {0, 0, 0};
     for (int i = 0; i < 3; i++) {
@@ -1159,74 +1344,24 @@ static void* crawl_thread(void* arg) {
         web_total[i] = (int)wt.total;
         web_pages[i] = web_total[i] > 0 ? (web_total[i] + 99) / 100 : 0;
     }
-    int total_pages = rs_pages + dl_pages + web_pages[0] + web_pages[1] + web_pages[2];
-    if (total_pages <= 0) total_pages = 1;
-    g_crawl_pages = total_pages;
     g_crawl_total = rs_total + dl_total + web_total[0] + web_total[1] + web_total[2];
-    int step = 0;
+    int dl_n = quick ? (dl_pages < 2 ? dl_pages : 2) : dl_pages;
+    if (dl_n > 0) load_romsns_slugcats(); /* genre join map for dlarchive posts */
+    for (int page = 1; page <= dl_n; page++) crawl_queue_add(1, page);
+    for (int s = 0; s < 3; s++) {
+        g_src_kind_pages[2 + s] = web_pages[s];
+        int wn = quick ? (web_pages[s] > 0 ? 1 : 0) : web_pages[s];
+        if (wn > 0) catmap_load(web_base[s], &g_web_cm[s]);
+        for (int page = 1; page <= wn; page++) crawl_queue_add(2 + s, page);
+    }
+    pthread_mutex_lock(&g_cjob_lock);
+    g_crawl_pages = g_ncjobs > 0 ? g_ncjobs : 1;
+    g_crawl_enqueue_done = 1;
+    pthread_mutex_unlock(&g_cjob_lock);
 
-    /* romslab: full crawl or quick refresh of the newest posts */
-    {
-        int max_pages = quick ? 12 : (rs_pages + 2);
-        for (int page = 1; page <= max_pages; page++) {
-            int added = 0;
-            int p = rs_pages, t = rs_total;
-            crawl_page(page, &p, &t, &added, quick);
-            if (p > 0 && p <= rs_pages + 5) rs_pages = p;
-            if (t > 0) rs_total = t;
-            step++;
-            g_crawl_page = step;
-            pthread_mutex_lock(&g_cat_lock);
-            int count = g_ngames;
-            if (step % 5 == 0) save_catalog_locked();
-            pthread_mutex_unlock(&g_cat_lock);
-            slog("crawl romslab %d/%d: +%d (total %d, %d games)", page, rs_pages, added, rs_total, count);
-            if (g_crawl_err[0]) break;
-            if (page >= rs_pages && !quick) break;
-            if (quick && added < 20) break;
-            if (!quick && added == 0 && page > 1 && page > rs_pages) break;
-            usleep(100000);
-        }
-    }
-    /* dlarchive: every post carries a Fast Drive id resolved on the console */
-    if (!g_crawl_err[0] && dl_pages > 0) {
-        load_romsns_slugcats();
-        for (int page = 1; page <= dl_pages; page++) {
-            int added = 0;
-            crawl_dlarchive_page(page, &added);
-            step++;
-            g_crawl_page = step;
-            pthread_mutex_lock(&g_cat_lock);
-            int count = g_ngames;
-            if (step % 5 == 0) save_catalog_locked();
-            pthread_mutex_unlock(&g_cat_lock);
-            slog("crawl dlarchive %d/%d: +%d (%d games)", page, dl_pages, added, count);
-            if (g_crawl_err[0]) break;
-            if (quick && added < 20) break;
-            if (page > dl_pages + 2) break;
-            usleep(100000);
-        }
-    }
-    /* nswitchroms.net / romsns.net / romsswitch.com */
-    for (int s = 0; s < 3 && !g_crawl_err[0]; s++) {
-        if (web_pages[s] <= 0) continue;
-        catmap_t cm;
-        catmap_load(web_base[s], &cm);
-        for (int page = 1; page <= web_pages[s]; page++) {
-            int added = 0;
-            crawl_wp_games_page(web_base[s], web_src[s], page, &cm, &added);
-            step++;
-            g_crawl_page = step;
-            pthread_mutex_lock(&g_cat_lock);
-            int count = g_ngames;
-            if (step % 5 == 0) save_catalog_locked();
-            pthread_mutex_unlock(&g_cat_lock);
-            slog("crawl %s %d/%d: +%d (%d games)", src_label(web_src[s]), page, web_pages[s], added, count);
-            if (g_crawl_err[0]) break;
-            if (quick && added < 20) break;
-            usleep(100000);
-        }
-    }
+    if (nth == 0) crawl_worker(NULL); /* fallback: do it on this thread */
+    for (int i = 0; i < nth; i++) pthread_join(th[i], NULL);
+
     pthread_mutex_lock(&g_cat_lock);
     save_catalog_locked();
     g_crawling = 0;
@@ -1685,6 +1820,33 @@ static void write_detail_cache(const char* cache_path, const char* out) {
 }
 
 /* ---- game detail (all sources) ---- */
+static char* compose_detail_json(int gid, int media_id, const char* title, const char* slug, const char* date,
+                                 const char* formats, const char* cover, cJSON* opts) {
+    if (!opts) opts = cJSON_CreateArray();
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "id", gid);
+    cJSON_AddNumberToObject(root, "media", media_id);
+    cJSON_AddStringToObject(root, "title", title ? title : "");
+    cJSON_AddStringToObject(root, "slug", slug ? slug : "");
+    cJSON_AddStringToObject(root, "date", date ? date : "");
+    cJSON_AddStringToObject(root, "formats", formats ? formats : "");
+    cJSON_AddStringToObject(root, "cover", cover ? cover : "");
+    cJSON_AddStringToObject(root, "source", src_label(gid_src(gid)));
+    cJSON_AddBoolToObject(root, "installed", is_installed(gid));
+    cJSON_AddNumberToObject(root, "cacheV", atoi(DETAIL_CACHE_V));
+    cJSON_AddItemToObject(root, "options", opts);
+    char* out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return out;
+}
+
+static void write_detail_cache_gid(int gid, const char* out) {
+    if (!out) return;
+    char cache_path[512];
+    snprintf(cache_path, sizeof cache_path, POSTS_DIR "/%d.json", gid);
+    write_detail_cache(cache_path, out);
+}
+
 static char* build_game_detail_ex(int gid, int refresh, int* status_out, vcurl_t* vc) {
     int src = gid_src(gid);
     int post = gid_post(gid);
@@ -1750,21 +1912,7 @@ static char* build_game_detail_ex(int gid, int refresh, int* status_out, vcurl_t
         }
         cJSON_Delete(pj);
     }
-    if (!opts) opts = cJSON_CreateArray();
-    cJSON* root = cJSON_CreateObject();
-    cJSON_AddNumberToObject(root, "id", gid);
-    cJSON_AddNumberToObject(root, "media", media_id);
-    cJSON_AddStringToObject(root, "title", meta_title);
-    cJSON_AddStringToObject(root, "slug", meta_slug);
-    cJSON_AddStringToObject(root, "date", meta_date);
-    cJSON_AddStringToObject(root, "formats", meta_fmt);
-    cJSON_AddStringToObject(root, "cover", meta_cover);
-    cJSON_AddStringToObject(root, "source", src_label(src));
-    cJSON_AddBoolToObject(root, "installed", is_installed(gid));
-    cJSON_AddNumberToObject(root, "cacheV", atoi(DETAIL_CACHE_V));
-    cJSON_AddItemToObject(root, "options", opts);
-    char* out = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
+    char* out = compose_detail_json(gid, media_id, meta_title, meta_slug, meta_date, meta_fmt, meta_cover, opts);
     if (out) write_detail_cache(cache_path, out);
     *status_out = 200;
     return out;
@@ -1801,11 +1949,124 @@ static int refresh_detail_cache(int wp_id, int* nopts_out, vcurl_t* vc) {
 static volatile int g_verify_stop = 0;
 static int g_verify_steps = 0;
 
+/* The newer sources expose their full post body through the WP REST API, so
+   up to 100 pending games can be verified in ONE request (?include=id,id,...)
+   instead of one request per game. This is the big speed-up: ~2,500 checks
+   become ~26 requests. */
+static const int g_batch_srcs[4] = {SRC_DLARCHIVE, SRC_NSWITCHROMS, SRC_ROMSNS, SRC_ROMSSWITCH};
+
+/* Returns 1 when a batch was processed, -1 on a request failure, 0 when no
+   batchable source has pending games. */
+static int verify_batch_step(vcurl_t* vc) {
+    int src = -1, n = 0;
+    int ids[100], gids[100];
+    pthread_mutex_lock(&g_cat_lock);
+    for (int si = 0; si < 4 && src < 0; si++) {
+        int s = g_batch_srcs[si];
+        n = 0;
+        for (int i = 0; i < g_ngames && n < 100; i++) {
+            if (g_games[i].check != 0) continue;
+            int gid = g_games[i].wp_id;
+            if (gid_src(gid) != s) continue;
+            ids[n] = gid_post(gid);
+            gids[n] = gid;
+            g_games[i].check = 3;
+            n++;
+        }
+        if (n > 0) src = s;
+    }
+    pthread_mutex_unlock(&g_cat_lock);
+    if (src < 0 || n == 0) return 0;
+
+    char url[2600];
+    int off = snprintf(url, sizeof url, "%s/wp-json/wp/v2/%s?per_page=100&_fields=id,content&include=",
+                       src_site(src), src == SRC_DLARCHIVE ? "roms" : "posts");
+    for (int i = 0; i < n && off > 0 && off < (int)sizeof url - 16; i++)
+        off += snprintf(url + off, sizeof url - (size_t)off, "%s%d", i ? "," : "", ids[i]);
+
+    char* body = NULL;
+    size_t blen = 0;
+    long st = 0;
+    int rc = vcurl_get(vc, url, &body, &blen, &st, 45);
+    if (rc != 0 || st != 200 || !body) {
+        free(body);
+        slog("verify batch %s failed (rc=%d HTTP %ld), will retry", src_label(src), rc, st);
+        pthread_mutex_lock(&g_cat_lock);
+        for (int i = 0; i < n; i++) {
+            game_t* g = find_game_locked(gids[i]);
+            if (g && g->check == 3) g->check = 0;
+        }
+        pthread_mutex_unlock(&g_cat_lock);
+        return -1;
+    }
+
+    cJSON* arr = cJSON_ParseWithLength(body, blen);
+    free(body);
+    int done = 0;
+    if (arr && cJSON_IsArray(arr)) {
+        cJSON* it = NULL;
+        cJSON_ArrayForEach(it, arr) {
+            int pid = ji(it, "id", 0);
+            if (pid <= 0) continue;
+            int gid = gid_make(src, pid);
+            int in_batch = 0;
+            for (int i = 0; i < n; i++)
+                if (gids[i] == gid) { in_batch = 1; break; }
+            if (!in_batch) continue;
+
+            const char* content = js(cJSON_GetObjectItemCaseSensitive(it, "content"), "rendered");
+            cJSON* opts = (src == SRC_DLARCHIVE) ? parse_dlarchive_options(content) : parse_post_options(content);
+            int nopts = opts ? cJSON_GetArraySize(opts) : 0;
+
+            char title[230] = {0}, slug[170] = {0}, date[16] = {0}, fmt[24] = {0}, cover[320] = {0};
+            int media = 0;
+            pthread_mutex_lock(&g_cat_lock);
+            game_t* g = find_game_locked(gid);
+            if (g) {
+                snprintf(title, sizeof title, "%s", g->title);
+                snprintf(slug, sizeof slug, "%s", g->slug);
+                snprintf(date, sizeof date, "%s", g->date);
+                snprintf(fmt, sizeof fmt, "%s", g->formats);
+                snprintf(cover, sizeof cover, "%s", g->cover);
+                media = g->media_id;
+            }
+            pthread_mutex_unlock(&g_cat_lock);
+
+            char* out = compose_detail_json(gid, media, title, slug, date, fmt, cover, opts);
+            write_detail_cache_gid(gid, out);
+            free(out);
+
+            pthread_mutex_lock(&g_cat_lock);
+            g = find_game_locked(gid);
+            if (g) g->check = nopts > 0 ? 1 : 2;
+            g_verify_steps++;
+            if (g_verify_steps % 20 == 0) save_catalog_locked();
+            pthread_mutex_unlock(&g_cat_lock);
+            done++;
+        }
+    }
+    cJSON_Delete(arr);
+
+    if (done < n) {
+        /* IDs the API did not return stay pending for a later attempt */
+        pthread_mutex_lock(&g_cat_lock);
+        for (int i = 0; i < n; i++) {
+            game_t* g = find_game_locked(gids[i]);
+            if (g && g->check == 3) g->check = 0;
+        }
+        pthread_mutex_unlock(&g_cat_lock);
+    }
+    return 1;
+}
+
 static void* verify_thread_fn(void* arg) {
     (void)arg;
     vcurl_t* vc = vcurl_new();
     for (;;) {
         if (g_verify_stop) break;
+        int brc = verify_batch_step(vc);
+        if (brc > 0) continue;
+        if (brc < 0) { usleep(700000); continue; }
         int wp_id = 0;
         pthread_mutex_lock(&g_cat_lock);
         int best = -1;
@@ -1819,7 +2080,7 @@ static void* verify_thread_fn(void* arg) {
         }
         pthread_mutex_unlock(&g_cat_lock);
         if (!wp_id) {
-            usleep(700000);
+            usleep(400000);
             continue;
         }
         int nopts = 0;
@@ -1833,8 +2094,8 @@ static void* verify_thread_fn(void* arg) {
         g_verify_steps++;
         if (g_verify_steps % 20 == 0) save_catalog_locked();
         pthread_mutex_unlock(&g_cat_lock);
-        if (rc != 0) usleep(1500000);
-        else usleep(120000);
+        if (rc != 0) usleep(700000);
+        else usleep(15000);
     }
     vcurl_free(vc);
     return NULL;
@@ -1842,7 +2103,8 @@ static void* verify_thread_fn(void* arg) {
 
 /* ------------------------------------------------------------------ jobs */
 
-enum { JS_NONE = 0, JS_BROWSER = 1, JS_DOWNLOADING = 3, JS_EXTRACTING = 4, JS_DONE = 5, JS_FAILED = 6, JS_CANCELLED = 7 };
+enum { JS_NONE = 0, JS_BROWSER = 1, JS_DOWNLOADING = 3, JS_EXTRACTING = 4, JS_DONE = 5, JS_FAILED = 6, JS_CANCELLED = 7,
+       JS_PAUSED = 8 };
 
 typedef struct {
     int used;
@@ -1860,6 +2122,7 @@ typedef struct {
     volatile long long got;
     volatile long long total;
     volatile int cancel;
+    volatile int paused;
     char message[256];
     char error[256];
     char saved_name[260];
@@ -1885,6 +2148,38 @@ static void job_set_message(job_t* j, const char* msg) {
     pthread_mutex_unlock(&g_jobs_lock);
 }
 
+/* Caller holds g_jobs_lock. Show "paused" instead of "downloading" when the
+   worker is about to transfer and the user has asked for a pause. */
+static void job_enter_downloading_locked(job_t* j) {
+    if (j->paused) {
+        j->state = JS_PAUSED;
+        snprintf(j->message, sizeof j->message, "Paused");
+    } else {
+        j->state = JS_DOWNLOADING;
+        snprintf(j->message, sizeof j->message, "Downloading...");
+    }
+}
+
+/* Block a worker while its job is paused; returns immediately on cancel. */
+static void job_wait_if_paused(job_t* j) {
+    if (!j->paused || j->cancel) return;
+    pthread_mutex_lock(&g_jobs_lock);
+    if (j->state == JS_DOWNLOADING) {
+        j->state = JS_PAUSED;
+        snprintf(j->message, sizeof j->message, "Paused");
+    }
+    pthread_mutex_unlock(&g_jobs_lock);
+    while (j->paused && !j->cancel) usleep(120000);
+    if (!j->cancel) {
+        pthread_mutex_lock(&g_jobs_lock);
+        if (j->state == JS_PAUSED) {
+            j->state = JS_DOWNLOADING;
+            snprintf(j->message, sizeof j->message, "Downloading...");
+        }
+        pthread_mutex_unlock(&g_jobs_lock);
+    }
+}
+
 static void job_fail(job_t* j, const char* err) {
     pthread_mutex_lock(&g_jobs_lock);
     snprintf(j->error, sizeof j->error, "%s", err ? err : "failed");
@@ -1894,8 +2189,7 @@ static void job_fail(job_t* j, const char* err) {
     slog("job %d: failed: %s", j->id, err ? err : "");
 }
 
-/* Ask the PC link resolver (switch-store server on the LAN) to pass
- * datanodes' Turnstile check and return the signed direct URL. */
+/* Cancel callback for console-side link resolution curl transfers. */
 static int resolver_cancel_cb(void* ud, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
     (void)a; (void)b; (void)c; (void)d;
     volatile int* cancel = (volatile int*)ud;
@@ -2251,7 +2545,7 @@ static size_t dl_header(char* data, size_t size, size_t n, void* ud) {
 static size_t dl_write(char* data, size_t size, size_t n, void* ud) {
     dl_t* d = (dl_t*)ud;
     size_t len = size * n;
-    if (d->job->cancel) return 0;
+    if (d->job->cancel || d->job->paused) return 0;
     if (d->truncate_on_200 && !d->restarted) {
         lseek(d->fd, 0, SEEK_SET);
         if (ftruncate(d->fd, 0) != 0) return 0;
@@ -2277,7 +2571,7 @@ static size_t dl_write(char* data, size_t size, size_t n, void* ud) {
 static int dl_progress_cb(void* ud, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
     (void)dt; (void)dn; (void)ut; (void)un;
     dl_t* d = (dl_t*)ud;
-    return d->job->cancel ? 1 : 0;
+    return (d->job->cancel || d->job->paused) ? 1 : 0;
 }
 
 /* Downloads url into DL_DIR/<filename>; on success fills saved_name and returns 0. */
@@ -2285,9 +2579,14 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
                             char* out_name, size_t out_cap, char* err, size_t errcap) {
     char part[600];
     snprintf(part, sizeof part, DL_DIR "/job%d.part", j->id);
-    int attempt;
-    for (attempt = 0; attempt < 3; attempt++) {
+    int attempt = 0;
+    while (attempt < 4) {
         if (j->cancel) { snprintf(err, errcap, "cancelled"); return -1; }
+        if (j->paused) {
+            job_wait_if_paused(j);
+            if (j->cancel) { snprintf(err, errcap, "cancelled"); return -1; }
+            continue;
+        }
         struct stat st;
         long long have = (stat(part, &st) == 0) ? (long long)st.st_size : 0;
         if (known_total > 0 && have == known_total) break;
@@ -2316,10 +2615,15 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
         curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 45L);
+        char curl_err[CURL_ERROR_SIZE];
+        curl_err[0] = 0;
+        curl_easy_setopt(c, CURLOPT_ERRORBUFFER, curl_err);
         char hdr[1500];
         struct curl_slist* headers = NULL;
         snprintf(hdr, sizeof hdr, "Referer: %s", j->browser_url[0] ? j->browser_url : "https://romslab.com/");
         headers = curl_slist_append(headers, hdr);
+        headers = curl_slist_append(headers, ACCEPT_HDR);
+        headers = curl_slist_append(headers, ACCEPT_LANG_HDR);
         curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
         if (have > 0) {
             char rng[64];
@@ -2333,6 +2637,12 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
         curl_easy_cleanup(c);
         close(fd);
         if (j->cancel) { unlink(part); snprintf(err, errcap, "cancelled"); return -1; }
+        if (j->paused) {
+            /* keep the partial file so resume continues with a Range request */
+            slog("job %d: paused at %lld bytes", j->id, j->got);
+            job_wait_if_paused(j);
+            continue;
+        }
         if (rc == CURLE_OK && (status == 200 || status == 206 || status == 416)) {
             long long size = 0;
             if (stat(part, &st) == 0) size = (long long)st.st_size;
@@ -2341,6 +2651,7 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
             else if (expect > 0 && size != expect) {
                 snprintf(err, errcap, "size mismatch (%lld / %lld)", size, expect);
                 usleep(800000);
+                attempt++;
                 continue;
             }
             if (d.total > 0) j->total = d.total;
@@ -2379,10 +2690,12 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
             return 0;
         }
         /* transient error: retry with resume */
-        slog("job %d: download attempt %d failed rc=%d (%s) status=%ld", j->id, attempt + 1, (int)rc,
-             curl_easy_strerror(rc), status);
-        snprintf(err, errcap, "download failed: %s (HTTP %ld)", curl_easy_strerror(rc), status);
-        usleep(1200000);
+        slog("job %d: download attempt %d failed rc=%d (%s) status=%ld err=%s", j->id, attempt + 1, (int)rc,
+             curl_easy_strerror(rc), status, curl_err[0] ? curl_err : "-");
+        snprintf(err, errcap, "download failed: %s (HTTP %ld)%s%s", curl_easy_strerror(rc), status,
+                 curl_err[0] ? " - " : "", curl_err[0] ? curl_err : "");
+        attempt++;
+        if (attempt < 4) usleep(1000000u * (unsigned)attempt);
     }
     long long size = 0;
     struct stat st;
@@ -2501,6 +2814,7 @@ static void* job_thread(void* arg) {
     job_t* j = (job_t*)arg;
     int job_id = j->id;
     slog("job %d start: wp=%d kind=%s host=%s url=%.120s", job_id, j->wp_id, j->kind, j->host, j->option_url);
+    if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
 
     int direct = !strcmp(j->host, "direct") || ends_ci(j->option_url, ".rar") || ends_ci(j->option_url, ".zip") ||
                  ends_ci(j->option_url, ".7z") || ends_ci(j->option_url, ".nsp") || ends_ci(j->option_url, ".xci") ||
@@ -2526,10 +2840,9 @@ static void* job_thread(void* arg) {
         slog("job %d: filekeeper link resolved: %.140s", job_id, direct_url);
         pthread_mutex_lock(&g_jobs_lock);
         snprintf(j->direct_url, sizeof j->direct_url, "%s", direct_url);
-        j->state = JS_DOWNLOADING;
         j->total = 0;
         j->got = 0;
-        snprintf(j->message, sizeof j->message, "Downloading...");
+        job_enter_downloading_locked(j);
         j->dialog_opened = 0;
         pthread_mutex_unlock(&g_jobs_lock);
     } else if (is_px) {
@@ -2550,10 +2863,9 @@ static void* job_thread(void* arg) {
         slog("job %d: pixeldrain link resolved: %.140s", job_id, direct_url);
         pthread_mutex_lock(&g_jobs_lock);
         snprintf(j->direct_url, sizeof j->direct_url, "%s", direct_url);
-        j->state = JS_DOWNLOADING;
         j->total = 0;
         j->got = 0;
-        snprintf(j->message, sizeof j->message, "Downloading...");
+        job_enter_downloading_locked(j);
         j->dialog_opened = 0;
         pthread_mutex_unlock(&g_jobs_lock);
     } else if (is_dla) {
@@ -2574,19 +2886,17 @@ static void* job_thread(void* arg) {
         slog("job %d: dlarchive link resolved: %.140s", job_id, direct_url);
         pthread_mutex_lock(&g_jobs_lock);
         snprintf(j->direct_url, sizeof j->direct_url, "%s", direct_url);
-        j->state = JS_DOWNLOADING;
         j->total = 0;
         j->got = 0;
-        snprintf(j->message, sizeof j->message, "Downloading...");
+        job_enter_downloading_locked(j);
         j->dialog_opened = 0;
         pthread_mutex_unlock(&g_jobs_lock);
     } else if (direct) {
         pthread_mutex_lock(&g_jobs_lock);
         snprintf(j->direct_url, sizeof j->direct_url, "%s", j->option_url);
-        j->state = JS_DOWNLOADING;
-        snprintf(j->message, sizeof j->message, "Downloading...");
         j->total = 0;
         j->got = 0;
+        job_enter_downloading_locked(j);
         pthread_mutex_unlock(&g_jobs_lock);
     } else {
         job_fail(j, "this link cannot be downloaded automatically on the console");
@@ -2601,6 +2911,7 @@ static void* job_thread(void* arg) {
         else job_fail(j, err[0] ? err : "download failed");
         return NULL;
     }
+    if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
     const char* dest_dir = (!strcmp(j->kind, "update") || !strcmp(j->kind, "dlc")) ? EGL_UPD : EGL_ROMS;
     char archive_path[700];
     snprintf(archive_path, sizeof archive_path, DL_DIR "/%s", saved);
@@ -2663,19 +2974,8 @@ static int create_job(int wp_id, const char* title, const char* url, const char*
                       const char* expected_filename, char* err, size_t errcap) {
     if (!url || !*url) { snprintf(err, errcap, "missing url"); return -1; }
     pthread_mutex_lock(&g_jobs_lock);
-    /* only one download/capture session at a time: stop any older active job */
-    for (int i = 0; i < MAX_JOBS; i++) {
-        if (g_jobs[i].used) {
-            int s = g_jobs[i].state;
-            if (s != JS_DONE && s != JS_FAILED && s != JS_CANCELLED) {
-                g_jobs[i].cancel = 1;
-                if (s == JS_BROWSER) {
-                    g_jobs[i].state = JS_CANCELLED;
-                    snprintf(g_jobs[i].message, sizeof g_jobs[i].message, "Replaced by a new download");
-                }
-            }
-        }
-    }
+    /* Multiple downloads can run side by side (each has its own thread/part
+       file); the Downloads screen lets the user pause, resume or cancel any. */
     job_t* slot = NULL;
     for (int i = 0; i < MAX_JOBS; i++) {
         if (!g_jobs[i].used) { slot = &g_jobs[i]; break; }
@@ -2735,7 +3035,9 @@ static cJSON* job_json_locked(job_t* j) {
     else if (code == JS_DONE) st = "done";
     else if (code == JS_FAILED) st = "failed";
     else if (code == JS_CANCELLED) st = "cancelled";
+    else if (code == JS_PAUSED) st = "paused";
     cJSON_AddStringToObject(o, "state", st);
+    cJSON_AddBoolToObject(o, "paused", j->paused != 0);
     cJSON_AddStringToObject(o, "browserUrl", j->browser_url);
     cJSON_AddStringToObject(o, "message", j->message);
     cJSON_AddStringToObject(o, "error", j->error);
@@ -3074,7 +3376,8 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         job_t* j = job_by_id_locked(id);
         if (j) {
             j->cancel = 1;
-            if (j->state == JS_BROWSER) {
+            j->paused = 0;
+            if (j->state == JS_BROWSER || j->state == JS_PAUSED || j->state == JS_NONE) {
                 j->state = JS_CANCELLED;
                 snprintf(j->message, sizeof j->message, "Cancelled");
             }
@@ -3082,6 +3385,53 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         pthread_mutex_unlock(&g_jobs_lock);
         cJSON* o = cJSON_CreateObject();
         cJSON_AddBoolToObject(o, "ok", j != NULL);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strncmp(path, "/api/pause/", 11)) {
+        int id = atoi(path + 11);
+        pthread_mutex_lock(&g_jobs_lock);
+        job_t* j = job_by_id_locked(id);
+        int ok = 0;
+        if (j) {
+            int s = j->state;
+            if (s == JS_NONE || s == JS_BROWSER || s == JS_DOWNLOADING || s == JS_PAUSED) {
+                j->paused = 1;
+                if (s == JS_BROWSER || s == JS_DOWNLOADING) {
+                    j->state = JS_PAUSED;
+                    snprintf(j->message, sizeof j->message, "Paused");
+                }
+                ok = 1;
+            }
+        }
+        pthread_mutex_unlock(&g_jobs_lock);
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "ok", ok);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strncmp(path, "/api/resume/", 12)) {
+        int id = atoi(path + 12);
+        pthread_mutex_lock(&g_jobs_lock);
+        job_t* j = job_by_id_locked(id);
+        int ok = 0;
+        if (j) {
+            int s = j->state;
+            if (s == JS_DONE || s == JS_FAILED || s == JS_CANCELLED) {
+                ok = 0;
+            } else if (j->paused) {
+                j->paused = 0;
+                if (s == JS_PAUSED) snprintf(j->message, sizeof j->message, "Resuming...");
+                ok = 1;
+            } else {
+                ok = 1; /* already running */
+            }
+        }
+        pthread_mutex_unlock(&g_jobs_lock);
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "ok", ok);
         respond_json(fd, 200, o);
         cJSON_Delete(o);
         return;
@@ -3228,7 +3578,7 @@ int main(void) {
     if (pthread_create(&crawler, NULL, crawl_thread, NULL) != 0) slog("crawl thread failed");
     else pthread_detach(crawler);
 
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 16; i++) {
         pthread_t vt;
         if (pthread_create(&vt, NULL, verify_thread_fn, NULL) == 0) pthread_detach(vt);
         else slog("verify thread %d failed", i);

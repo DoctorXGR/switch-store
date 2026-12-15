@@ -46,7 +46,7 @@ fi
 
 # 2. compile the app (objects only - the SDK's clang wrapper supplies the target)
 CFLAGS="-std=c11 -O2 -Wall -Wextra -Wno-unused-function -ffunction-sections -fdata-sections -I$SRC -I$HB/include -I$HB/include/SDL2"
-for f in main ui net json compat app_heap browser_dialog; do
+for f in main ui net json compat app_heap browser_dialog audio; do
     "$SDK/bin/prospero-clang" $CFLAGS -c "$SRC/$f.c" -o "$BUILD/obj/$f.o"
 done
 
@@ -73,7 +73,7 @@ fi
     --wrap=malloc --wrap=calloc --wrap=realloc --wrap=free --wrap=posix_memalign --wrap=malloc_usable_size \
     --version-script "$P5/app-symbols.map" -e _start -o "$BUILD/llvm-pie.elf" \
     "$BUILD/obj/app_crt.o" "$BUILD/obj/app_cpp_runtime.o" \
-    "$BUILD/obj/main.o" "$BUILD/obj/ui.o" "$BUILD/obj/net.o" "$BUILD/obj/json.o" "$BUILD/obj/compat.o" "$BUILD/obj/app_heap.o" "$BUILD/obj/browser_dialog.o" \
+    "$BUILD/obj/main.o" "$BUILD/obj/ui.o" "$BUILD/obj/net.o" "$BUILD/obj/json.o" "$BUILD/obj/compat.o" "$BUILD/obj/app_heap.o" "$BUILD/obj/browser_dialog.o" "$BUILD/obj/audio.o" \
     --start-group \
         "$HB/lib/libSDL2_ttf.a" "$HB/lib/libSDL2_image.a" "$HB/lib/libSDL2.a" \
         "$HB/lib/libfreetype.a" "$HB/lib/libpng16.a" "$HB/lib/libjpeg.a" \

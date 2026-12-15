@@ -31,7 +31,7 @@ static int url_split(const char* url, char* host, size_t hcap, int* port, char* 
                      char* err, size_t errlen) {
     const char* p = url;
     if (!strncmp(p, "http://", 7)) p += 7;
-    else if (!strncmp(p, "https://", 8)) { errset(err, errlen, "https is not supported on the LAN client"); return -1; }
+    else if (!strncmp(p, "https://", 8)) { errset(err, errlen, "https is not supported on the local service client"); return -1; }
     else { errset(err, errlen, "bad url scheme"); return -1; }
 
     const char* slash = strchr(p, '/');
@@ -94,7 +94,7 @@ static int tcp_connect(const char* host, int port, char* err, size_t errlen) {
         tv.tv_usec = 0;
         int sel = select(fd + 1, NULL, &wf, NULL, &tv);
         if (sel <= 0) {
-            errset(err, errlen, sel == 0 ? "connect timed out - is the PC store running?" : "select failed");
+            errset(err, errlen, sel == 0 ? "connect timed out - is the console service running?" : "select failed");
             close(fd);
             return -1;
         }
@@ -376,7 +376,7 @@ int http_download(const char* url, const char* token, const char* dest, long lon
         }
         if (h.status != 200 && h.status != 206) {
             close(fd);
-            snprintf(last, sizeof last, "HTTP %d from PC store", h.status);
+            snprintf(last, sizeof last, "HTTP %d from console service", h.status);
             if (h.status >= 400 && h.status < 500) { errset(err, errlen, "%s", last); return -1; }
             continue;
         }
