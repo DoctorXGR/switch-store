@@ -35,7 +35,7 @@
 #include "browser_dialog.h"
 #include "audio.h"
 
-#define APP_VERSION "2.9.3"
+#define APP_VERSION "2.9.4"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is
@@ -60,7 +60,7 @@
 #define COLS 6
 #define VIS_ROWS 2
 #define PAGE_SIZE 36
-#define MAX_ITEMS 108
+#define MAX_ITEMS 360
 #define CAT_PAGE_MAX 40
 #define MAX_OPTIONS 16
 #define COVER_CACHE 96
@@ -161,14 +161,14 @@ typedef struct { char name[200]; long long size; } egl_entry_t;
 
 typedef enum {
     J_NONE = 0, J_STATUS, J_CATS, J_CATALOG, J_COVER, J_DETAIL, J_START_DL, J_START_TEST, J_JOB, J_JOBS,
-    J_CANCEL, J_PAUSE, J_RESUME, J_OPENED, J_START_SVC, J_LIB, J_APPLY_UPD, J_UPD_CHECK, J_UPD_INSTALL
+    J_CANCEL, J_PAUSE, J_RESUME, J_OPENED, J_START_SVC, J_STOP_SVC, J_LIB, J_APPLY_UPD, J_UPD_CHECK, J_UPD_INSTALL
 } jkind_t;
 
 typedef struct job {
     int kind;
     /* params */
     int a, b, c;
-    char s1[4096], s2[256], s3[300];
+    char s1[8192], s2[256], s3[300];
     int gen, append, offset;
 
     /* results */
@@ -179,6 +179,7 @@ typedef struct job {
     /* status */
     int s_catalog, s_crawling, s_cpage, s_cpages, s_ctotal, s_installed;
     int s_verifying, s_vpending, s_cattotal;
+    char s_version[24];
     double s_free, s_total;
     char s_cerr[200];
     char s_upd_state[24], s_upd_version[64], s_upd_msg[200];
@@ -215,6 +216,7 @@ typedef struct job {
     double r_got, r_total;
     int r_state_code;
     int r_dialog_opened;
+    int r_http;
 
     /* jobs list */
     dl_item_t jobs[12];
@@ -235,6 +237,10 @@ typedef struct {
     int inproc_tried;
     int inproc_started;
     int force_inproc; /* /data/switchstore.conf: inproc=1 (diagnostics) */
+    char svc_version[24];
+    int svc_restart_tried;
+    int svc_restart_pending;
+    unsigned int svc_restart_at;
 
     /* status */
     int catalog_count, crawling, crawl_page, crawl_pages, crawl_total, installed_count;
@@ -247,6 +253,7 @@ typedef struct {
     category_t cats[20];
     int ncats;
     int cats_loaded;
+    unsigned int cats_last_try; /* retry backoff while the first load fails */
     int cat_sel; /* index into cats */
 
     /* catalogue */
@@ -256,6 +263,7 @@ typedef struct {
     cat_item_t items[MAX_ITEMS];
     int sel, top_row;
     int cat_pending, cat_pending_offset, cat_pending_append;
+    int cat_done; /* server has no more items (or the array is full) */
     char cat_err[200];
     int reload_keep_id;
 
@@ -301,6 +309,9 @@ typedef struct {
     unsigned int dialog_close_next_ms;
     int dialog_failed;
     int job_post_pending;
+    int job_pending_wp; /* game id of the start request currently in flight */
+    int job_poll_fails;
+    int start_dl_queued; /* Cross pressed; start as soon as the request slot is free */
 
     /* options */
     int opt_sel;
@@ -654,6 +665,7 @@ static int thread_main(void* arg) {
             http_resp_free(&r);
             if (!root) snprintf(j->err, sizeof j->err, "bad status JSON");
             else {
+                snprintf(j->s_version, sizeof j->s_version, "%s", jstr(jget(root, "version"), ""));
                 j->s_catalog = jint(jget(root, "catalog"), 0);
                 j->s_crawling = jbool(jget(root, "crawling"), 0);
                 j->s_cpage = jint(jget(root, "crawlPage"), 0);
@@ -806,7 +818,7 @@ static int thread_main(void* arg) {
     } else if (j->kind == J_JOB) {
         snprintf(url, sizeof url, "%s/api/job/%d", SERVICE_BASE, j->a);
         if (http_request("GET", url, NULL, NULL, &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
-        else if (r.status != 200 || !r.body) { snprintf(j->err, sizeof j->err, "HTTP %d", r.status); http_resp_free(&r); }
+        else if (r.status != 200 || !r.body) { j->r_http = (int)r.status; snprintf(j->err, sizeof j->err, "HTTP %d", r.status); http_resp_free(&r); }
         else {
             jval* root = json_parse(r.body);
             http_resp_free(&r);
@@ -906,6 +918,12 @@ static int thread_main(void* arg) {
             snprintf(j->err, sizeof j->err, "%s",
                      last_err[0] ? last_err : "no bundled switchd.elf found (app0 / data)");
         }
+    } else if (j->kind == J_STOP_SVC) {
+        snprintf(url, sizeof url, "%s/api/shutdown", SERVICE_BASE);
+        if (http_request("POST", url, NULL, "{}", &r, err, sizeof err) == 0) http_resp_free(&r);
+        else logmsg("service shutdown request: %s", err);
+        SDL_Delay(800);
+        j->ok = 1;
     } else if (j->kind == J_LIB) {
         snprintf(url, sizeof url, "%s/api/library", SERVICE_BASE);
         if (http_request("GET", url, NULL, NULL, &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
@@ -1131,6 +1149,7 @@ static void trigger_catalog_reload(void) {
     app.offset = 0;
     app.sel = 0;
     app.top_row = 0;
+    app.cat_done = 0;
     app.cat_err[0] = 0;
     app.gen_loaded = 0;
 }
@@ -1211,6 +1230,10 @@ static void request_categories(void) {
 
 static void request_catalog(int offset, int append) {
     if (!app.online || app.cat_pending || g_job) return;
+    /* Never ask for a page that cannot be stored: when the list was full and
+       the cursor sat at the end, the app used to request the next page every
+       frame (15 req/s forever) and starve the service. */
+    if (append && (app.cat_done || app.n >= MAX_ITEMS)) return;
     job_t* j = calloc(1, sizeof(job_t));
     if (!j) return;
     j->kind = J_CATALOG;
@@ -1248,18 +1271,49 @@ static void request_detail(int wp_id) {
     if (!start_job(j)) { app.detail_pending = 0; app.detail_need = wp_id; }
 }
 
+/* A failed start must never be silent: the detail screen only drew d->err
+   when there were no options, so a rejected/timed-out POST looked like
+   "nothing happened" whenever the game had download options. */
+static void fail_download_start(const char* msg) {
+    const char* m = (msg && *msg) ? msg : "could not start the download";
+    app.job_id = 0;
+    app.job_post_pending = 0;
+    snprintf(app.job_state, sizeof app.job_state, "failed");
+    app.job_msg[0] = 0;
+    snprintf(app.job_err, sizeof app.job_err, "%s", m);
+    snprintf(app.d.err, sizeof app.d.err, "%s", m);
+    logmsg("download start failed: %s", app.job_err);
+}
+
+/* The console service lost this job (restarted / slot recycled): stop holding
+   the detail screen in a fake active state so Cross can start it again. */
+static void job_lost(void) {
+    int id = app.job_id;
+    app.job_id = 0;
+    app.job_poll_fails = 0;
+    snprintf(app.job_state, sizeof app.job_state, "failed");
+    snprintf(app.job_msg, sizeof app.job_msg, "%s", "The console service restarted and lost this download.");
+    snprintf(app.job_err, sizeof app.job_err, "%s", "The console service restarted - press Cross to start it again.");
+    logmsg("job %d lost (service restarted)", id);
+}
+
 static void send_start_download(void) {
     if (g_job || app.job_post_pending) return;
     detail_t* d = &app.d;
     int wp = app.autotest_mode ? 900000 : d->id;
     if (!app.autotest_mode) {
-        if (app.opt_sel < 0 || app.opt_sel >= d->nopts) return;
+        if (app.opt_sel < 0 || app.opt_sel >= d->nopts) {
+            fail_download_start("no download option selected");
+            return;
+        }
     }
     job_t* j = calloc(1, sizeof(job_t));
-    if (!j) return;
-    /* Build request body into s1, then add a dedicated flag via kind. We use a small
-       trick: J_START_DL handler reads the body from s1 verbatim. */
-    char e_url[2600], e_title[320], e_host[80], e_kind[40], e_fn[300], body[6400];
+    if (!j) { fail_download_start("out of memory"); return; }
+    /* Build the JSON body directly into s1 (the single-request thread reads it
+       verbatim). s1 is 8 KB: long signed URLs no longer truncate the body and
+       make the service answer "bad json". */
+    char e_url[5600], e_title[1500], e_host[240], e_kind[40], e_fn[1400];
+    int bn = -1;
     if (app.autotest_mode) {
         json_escape_str(app.autotest_url, e_url, sizeof e_url);
         snprintf(e_title, sizeof e_title, "Capture Test");
@@ -1268,11 +1322,11 @@ static void send_start_download(void) {
         e_fn[0] = 0;
         j->kind = J_START_TEST;
         if (app.autotest_file[0]) {
-            char e_fn2[180];
+            char e_fn2[300];
             json_escape_str(app.autotest_file, e_fn2, sizeof e_fn2);
-            snprintf(j->s1, sizeof j->s1, "{\"url\":\"%s\",\"filename\":\"%s\"}", e_url, e_fn2);
+            bn = snprintf(j->s1, sizeof j->s1, "{\"url\":\"%s\",\"filename\":\"%s\"}", e_url, e_fn2);
         } else {
-            snprintf(j->s1, sizeof j->s1, "{\"url\":\"%s\"}", e_url);
+            bn = snprintf(j->s1, sizeof j->s1, "{\"url\":\"%s\"}", e_url);
         }
     } else {
         option_t* o = &d->opts[app.opt_sel];
@@ -1281,14 +1335,21 @@ static void send_start_download(void) {
         json_escape_str(o->host, e_host, sizeof e_host);
         json_escape_str(o->kind, e_kind, sizeof e_kind);
         json_escape_str(o->filename, e_fn, sizeof e_fn);
-        snprintf(body, sizeof body,
-                 "{\"wpId\":%d,\"title\":\"%s\",\"url\":\"%s\",\"host\":\"%s\",\"kind\":\"%s\",\"filename\":\"%s\"}",
-                 wp, e_title, e_url, e_host, e_kind, e_fn);
+        bn = snprintf(j->s1, sizeof j->s1,
+                      "{\"wpId\":%d,\"title\":\"%s\",\"url\":\"%s\",\"host\":\"%s\",\"kind\":\"%s\",\"filename\":\"%s\"}",
+                      wp, e_title, e_url, e_host, e_kind, e_fn);
         j->kind = J_START_DL;
-        snprintf(j->s1, sizeof j->s1, "%s", body);
+        logmsg("download start requested: wp=%d opt=%d host=%s kind=%s (%s)", wp, app.opt_sel, o->host, o->kind,
+               o->label);
     }
+    if (bn < 0 || (size_t)bn >= sizeof j->s1) {
+        free(j);
+        fail_download_start("download request is too large");
+        return;
+    }
+    app.job_pending_wp = wp;
     app.job_post_pending = 1;
-    if (!start_job(j)) app.job_post_pending = 0;
+    if (!start_job(j)) fail_download_start("could not start the request thread");
 }
 
 static void request_job_poll(void) {
@@ -1407,6 +1468,18 @@ static void request_start_service(void) {
     j->kind = J_START_SVC;
     app.last_svc_try = SDL_GetTicks();
     start_job(j);
+}
+
+static int request_stop_service(void) {
+    if (g_job) return 0;
+    job_t* j = calloc(1, sizeof(job_t));
+    if (!j) return 0;
+    j->kind = J_STOP_SVC;
+    if (!start_job(j)) {
+        app.svc_restart_pending = 1;
+        app.svc_restart_at = SDL_GetTicks();
+    }
+    return 1;
 }
 
 /* In-process service fallback.
@@ -1610,6 +1683,19 @@ static void consume_job(job_t* j) {
                 app.free_known = 1;
             }
             if (j->s_cerr[0]) logmsg("crawl error: %s", j->s_cerr);
+            /* An app update replaces the package on disk, but an elfldr-spawned
+               switchd keeps running until it is told to stop, so a fresh app
+               could still be talking to the previous service version (and its
+               old download bugs). Restart it once when versions differ — before
+               anything else starts a request and takes the single job slot. */
+            if (j->s_version[0]) snprintf(app.svc_version, sizeof app.svc_version, "%s", j->s_version);
+            if (app.svc_version[0] && strcmp(app.svc_version, APP_VERSION) != 0 &&
+                !app.svc_restart_tried && !app.inproc_started && app.busy_jobs == 0 &&
+                !app.svc_restart_pending && !job_active_now()) {
+                app.svc_restart_tried = 1;
+                logmsg("service version %s != app %s - restarting the console service", app.svc_version, APP_VERSION);
+                if (!request_stop_service()) app.svc_restart_tried = 0;
+            }
             if (!app.cats_loaded) request_categories();
         } else {
             app.status_fails++;
@@ -1629,6 +1715,12 @@ static void consume_job(job_t* j) {
             logmsg("service start failed: %s", j->err);
             try_start_inproc_service();
         }
+    } else if (j->kind == J_STOP_SVC) {
+        app.svc_restart_pending = 1;
+        app.svc_restart_at = SDL_GetTicks();
+        app.online = 0; /* service is down on purpose until the new payload binds */
+        app.status_fails = 0;
+        logmsg("service stopped for restart");
     } else if (j->kind == J_CATS) {
         if (j->ok) {
             app.ncats = j->c_n;
@@ -1640,6 +1732,8 @@ static void consume_job(job_t* j) {
                 app.reload_keep_id = app.items[app.sel].id;
             trigger_catalog_reload();
             logmsg("categories loaded: %d", app.ncats);
+        } else {
+            logmsg("categories failed: %s", j->err);
         }
     } else if (j->kind == J_CATALOG) {
         app.cat_pending = 0;
@@ -1652,6 +1746,7 @@ static void consume_job(job_t* j) {
                     app.total = j->cat_total;
                     g_catalog_shown = j->cat_total;
                     app.offset = 0;
+                    app.cat_done = (j->cat_n == 0);
                     app.gen_loaded = j->gen;
                     if (app.reload_keep_id > 0) {
                         for (int i = 0; i < app.n; i++) {
@@ -1666,6 +1761,7 @@ static void consume_job(job_t* j) {
                     int room = MAX_ITEMS - app.n;
                     int add = j->cat_n < room ? j->cat_n : room;
                     if (add > 0) memcpy(app.items + app.n, j->cat_items, sizeof(cat_item_t) * (size_t)add);
+                    if (add == 0) app.cat_done = 1; /* nothing more to store */
                     app.n += add;
                     app.total = j->cat_total;
                     g_catalog_shown = j->cat_total;
@@ -1693,8 +1789,15 @@ static void consume_job(job_t* j) {
         if (j->a == app.detail_id) {
             if (j->ok) {
                 app.d = j->detail;
+                app.d.err[0] = 0;
+                /* Default to the base GAME option: romslab posts sometimes list
+                   an "Update" button first that is actually a PC/emulator .rar,
+                   and pressing Cross on it downloaded the wrong file and failed
+                   unpacking instead of downloading the game. */
                 app.opt_sel = 0;
-                logmsg("detail loaded: id=%d opts=%d", app.d.id, app.d.nopts);
+                for (int k = 0; k < app.d.nopts; k++)
+                    if (!strcmp(app.d.opts[k].kind, "game")) { app.opt_sel = k; break; }
+                logmsg("detail loaded: id=%d opts=%d sel=%d", app.d.id, app.d.nopts, app.opt_sel);
                 /* show game cover in the detail view too */
                 if (!cover_find(app.d.media) && app.d.media > 0) request_cover(app.d.media);
             } else {
@@ -1705,6 +1808,13 @@ static void consume_job(job_t* j) {
         }
     } else if (j->kind == J_START_DL || j->kind == J_START_TEST) {
         app.job_post_pending = 0;
+        int pending_wp = app.job_pending_wp;
+        app.job_pending_wp = 0;
+        /* The request belongs to the game the user pressed Cross on; if they
+           already navigated to another detail screen, leave it untracked here
+           (it still shows in the Downloads list). */
+        int on_that_detail = app.autotest_mode ||
+                             (app.screen == SCR_DETAIL && pending_wp > 0 && app.detail_id == pending_wp);
         if (j->ok && j->new_job_id > 0) {
             app.job_id = j->new_job_id;
             snprintf(app.job_state, sizeof app.job_state, "browser");
@@ -1718,22 +1828,29 @@ static void consume_job(job_t* j) {
             app.job_prev_got = 0;
             app.job_prev_ms = SDL_GetTicks();
             app.job_last_poll = 0;
+            app.job_poll_fails = 0;
             app.job_dialog_attempted = 0;
-    app.dialog_cancel_sent = 0;
+            app.dialog_cancel_sent = 0;
             app.dialog_failed = 0;
             app.dialog_running = 0;
             app.dialog_close_requested = 0;
             app.dialog_close_attempts = 0;
-            app.job_wp = app.autotest_mode ? 900000 : app.d.id;
+            app.job_wp = app.autotest_mode ? 900000 : (pending_wp > 0 ? pending_wp : app.d.id);
             app.dl_last_poll = 0;
-            logmsg("download job %d started (wp=%d)", app.job_id, app.job_wp);
+            if (!on_that_detail) {
+                /* don't show another game's job on this detail screen */
+                app.job_id = 0;
+                app.job_state[0] = 0;
+            }
+            logmsg("download job %d started (wp=%d)", j->new_job_id, app.job_wp);
         } else {
             if (app.autotest_mode) app.autotest_started = 0;
-            else snprintf(app.d.err, sizeof app.d.err, "%s", j->err);
-            logmsg("download start failed: %s", j->err);
+            else if (on_that_detail) fail_download_start(j->err);
+            else logmsg("download start failed for wp=%d: %s", pending_wp, j->err);
         }
     } else if (j->kind == J_JOB) {
         if (j->ok && j->a == app.job_id) {
+            app.job_poll_fails = 0;
             snprintf(app.job_state, sizeof app.job_state, "%s", j->r_state);
             snprintf(app.job_msg, sizeof app.job_msg, "%s", j->r_msg);
             snprintf(app.job_err, sizeof app.job_err, "%s", j->r_err);
@@ -1760,6 +1877,16 @@ static void consume_job(job_t* j) {
                         if (app.items[i].id == app.job_wp) app.items[i].ready = 1;
                     app.d.installed = 1;
                 }
+            }
+        } else if (j->a == app.job_id && app.job_id > 0) {
+            /* a lost job must not leave the detail screen stuck "active":
+               after a service restart the job id no longer exists and pressing
+               Cross used to do nothing at all. */
+            if (j->r_http == 404) {
+                job_lost();
+            } else if (++app.job_poll_fails >= 5) {
+                logmsg("job poll failing for job %d: %s", app.job_id, j->err);
+                job_lost();
             }
         }
     } else if (j->kind == J_JOBS) {
@@ -2850,7 +2977,9 @@ static void draw_detail(void) {
         hints[nh++] = (hint_t){BTN_SQUARE, BTN_NONE, "Downloads"};
     } else {
         int loading_opts = (app.detail_pending == d->id || app.detail_need == d->id);
-        const char* cross_lbl = d->nopts == 0 && !loading_opts ? "Retry" : "Download";
+        const char* cross_lbl = (app.start_dl_queued || app.job_post_pending)
+                                    ? "Starting…"
+                                    : (d->nopts == 0 && !loading_opts ? "Retry" : "Download");
         hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, cross_lbl};
         if (d->nopts > 0) hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Choose link"};
         hints[nh++] = (hint_t){BTN_CIRCLE, BTN_NONE, "Back"};
@@ -3368,6 +3497,7 @@ static void start_job_for_selected_option(void) {
     if (app.autotest_mode) return;
     if (app.opt_sel < 0 || app.opt_sel >= app.d.nopts) return;
     app.job_id = 0;
+    app.job_poll_fails = 0;
     app.job_state[0] = 0;
     app.job_err[0] = 0;
     app.job_msg[0] = 0;
@@ -3427,6 +3557,8 @@ static void handle_catalog_input(void) {
             app.detail_id = it->id;
             app.opt_sel = 0;
             app.autotest_mode = 0;
+            app.start_dl_queued = 0;
+            app.job_poll_fails = 0;
             app.job_id = 0;
             app.job_state[0] = 0;
             app.job_err[0] = 0;
@@ -3442,7 +3574,8 @@ static void handle_catalog_input(void) {
             request_detail(it->id);
             if (!cover_find(it->media)) request_cover(it->media);
         }
-        if (app.n > 0 && app.n < app.total && app.sel >= app.n - 8 && !app.cat_pending && !g_job && app.gen_loaded == app.gen) {
+        if (app.n > 0 && app.n < app.total && app.n < MAX_ITEMS && !app.cat_done && app.sel >= app.n - 8 &&
+            !app.cat_pending && !g_job && app.gen_loaded == app.gen) {
             request_catalog(app.n, 1);
         }
     }
@@ -3544,29 +3677,36 @@ static void handle_detail_input(void) {
             request_cancel_job();
             return;
         }
+        app.start_dl_queued = 0;
         app.screen = SCR_CATALOG;
         app.detail_need = 0;
         return;
     }
     if (g_hits[PB_START]) { open_library(); return; }
+    if (g_hits[PB_DOWN] || g_hits[PB_UP]) app.start_dl_queued = 0;
     if (app.d.nopts > 0 && !job_active_now()) {
         if (g_hits[PB_DOWN]) { if (app.opt_sel < app.d.nopts - 1) app.opt_sel++; }
         if (g_hits[PB_UP]) { if (app.opt_sel > 0) app.opt_sel--; }
     }
     if (g_hits[PB_A]) {
         if (app.autotest_mode) return;
-        if (!app.online) { request_status(); return; }
         if (job_active_now()) {
             if (!strcmp(app.job_state, "paused")) request_resume_job(app.job_id);
             return;
         }
-        if (g_job) return;
         if (app.job_state[0] && !job_terminal(app.job_state)) return;
         if (app.d.nopts == 0) {
             if (!app.detail_pending) request_detail(app.detail_id);
             return;
         }
-        start_job_for_selected_option();
+        if (app.opt_sel < 0 || app.opt_sel >= app.d.nopts) return;
+        /* Never drop the press just because a background status/job/cover
+           request currently owns the single request slot (or because a status
+           poll briefly flagged the service offline): queue it and the main loop
+           starts the download the moment the slot frees. */
+        app.start_dl_queued = 1;
+        logmsg("download requested (wp=%d opt=%d %s) - queued", app.detail_id, app.opt_sel,
+               app.d.opts[app.opt_sel].kind);
     }
 }
 
@@ -3807,8 +3947,28 @@ int main(void) {
             dispatch_job_ctl(k, id);
         }
 
+        /* ---- queued Cross-on-download press: run it before any poll can grab
+           the request slot, so a button press is never lost ---- */
+        if (app.start_dl_queued && !g_job && !app.dialog_active) {
+            app.start_dl_queued = 0;
+            if (app.screen == SCR_DETAIL && !job_active_now() && app.d.nopts > 0 &&
+                app.opt_sel >= 0 && app.opt_sel < app.d.nopts) {
+                start_job_for_selected_option();
+            } else if (app.screen == SCR_DETAIL && app.d.nopts > 0) {
+                logmsg("queued download ignored: job %d active (%s)", app.job_id, app.job_state);
+            }
+        }
+
+        /* ---- a service version mismatch was stopped: bring the new payload up ---- */
+        if (app.svc_restart_pending && !g_job && (unsigned int)(now - app.svc_restart_at) >= 500) {
+            app.svc_restart_pending = 0;
+            app.last_svc_try = 0;
+            last_status_ms = now - 30000; /* status poll immediately */
+            request_start_service();
+        }
+
         /* ---- check GitHub once as soon as the service is online (on app open) ---- */
-        if (app.online && !app.upd_check_sent && !g_job) {
+        if (app.online && !app.upd_check_sent && !g_job && !app.svc_restart_pending) {
             if (request_update_check()) app.upd_check_sent = 1;
         }
 
@@ -3839,7 +3999,11 @@ int main(void) {
         }
 
         /* ---- first data loads ---- */
-        if (app.online && !app.cats_loaded && !g_job) request_categories();
+        if (app.online && !app.cats_loaded && !g_job &&
+            (app.cats_last_try == 0 || (unsigned int)(now - app.cats_last_try) > 2000)) {
+            app.cats_last_try = now ? now : 1;
+            request_categories();
+        }
         if (app.detail_need && app.screen == SCR_DETAIL && !app.detail_pending && !g_job) {
             int want = app.detail_need;
             app.detail_need = 0;
@@ -3850,7 +4014,7 @@ int main(void) {
         if (app.online && app.screen == SCR_CATALOG && app.cats_loaded && !g_job && !app.cat_pending) {
             if (app.gen_loaded != app.gen) {
                 request_catalog(0, 0);
-            } else if (app.n > 0 && app.n < app.total && app.sel >= app.n - 6) {
+            } else if (app.n > 0 && app.n < app.total && app.n < MAX_ITEMS && !app.cat_done && app.sel >= app.n - 6) {
                 request_catalog(app.n, 1);
             }
         }

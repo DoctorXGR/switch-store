@@ -35,7 +35,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.3"
+#define SVC_VERSION "2.9.4"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -2109,18 +2109,67 @@ static char* read_detail_cache(const char* cache_path) {
     return read_detail_cache_ver(cache_path, 0);
 }
 
+/* Atomic write: a crash / power cut mid-write must never leave a truncated
+   cache file that every later /api/game request then serves as valid. */
 static void write_detail_cache(const char* cache_path, const char* out) {
-    FILE* f = fopen(cache_path, "wb");
-    if (f) {
-        fwrite(out, 1, strlen(out), f);
-        fclose(f);
+    char tmp[560];
+    snprintf(tmp, sizeof tmp, "%s.tmp", cache_path);
+    FILE* f = fopen(tmp, "wb");
+    if (!f) return;
+    size_t n = strlen(out);
+    int ok = fwrite(out, 1, n, f) == n;
+    if (ok) ok = fflush(f) == 0;
+    if (fclose(f) != 0) ok = 0;
+    if (ok) {
+        if (rename(tmp, cache_path) != 0) unlink(tmp);
+    } else {
+        unlink(tmp); /* keep any previous good cache intact */
     }
+}
+
+/* A cached detail page is only usable if it is valid JSON with an options
+   array; a corrupt cache otherwise produced HTTP 500 forever on that game. */
+static int detail_json_ok(const char* s) {
+    if (!s) return 0;
+    cJSON* r = cJSON_Parse(s);
+    if (!r) return 0;
+    int ok = cJSON_IsObject(r) != 0;
+    if (ok) {
+        cJSON* o = cJSON_GetObjectItemCaseSensitive(r, "options");
+        if (!o || !cJSON_IsArray(o)) ok = 0;
+    }
+    cJSON_Delete(r);
+    return ok;
+}
+
+/* Base game options before updates/DLC in the detail response so the first
+   (default selected) option is the game itself when a post has one. */
+static cJSON* order_options_game_first(cJSON* opts) {
+    if (!opts || !cJSON_IsArray(opts)) {
+        if (opts) cJSON_Delete(opts);
+        return cJSON_CreateArray();
+    }
+    cJSON* out = cJSON_CreateArray();
+    if (!out) return opts;
+    for (int pass = 0; pass < 2; pass++) {
+        cJSON* it = NULL;
+        cJSON_ArrayForEach(it, opts) {
+            const char* k = js(it, "kind");
+            int is_game = strcmp(k, "update") != 0 && strcmp(k, "dlc") != 0;
+            if ((pass == 0) == is_game) {
+                cJSON* d = cJSON_Duplicate(it, 1);
+                if (d) cJSON_AddItemToArray(out, d);
+            }
+        }
+    }
+    cJSON_Delete(opts);
+    return out;
 }
 
 /* ---- game detail (all sources) ---- */
 static char* compose_detail_json(int gid, int media_id, const char* title, const char* slug, const char* date,
                                  const char* formats, const char* cover, cJSON* opts) {
-    if (!opts) opts = cJSON_CreateArray();
+    opts = order_options_game_first(opts);
     cJSON* root = cJSON_CreateObject();
     cJSON_AddNumberToObject(root, "id", gid);
     cJSON_AddNumberToObject(root, "media", media_id);
@@ -2169,7 +2218,12 @@ static char* build_game_detail_ex(int gid, int refresh, int* status_out, vcurl_t
     snprintf(cache_path, sizeof cache_path, POSTS_DIR "/%d.json", gid);
     if (!refresh) {
         char* cached = read_detail_cache(cache_path);
-        if (cached) { *status_out = 200; return cached; }
+        if (cached) {
+            if (detail_json_ok(cached)) { *status_out = 200; return cached; }
+            slog("detail: discarding corrupt cache for %d", gid);
+            free(cached);
+            unlink(cache_path);
+        }
     }
     cJSON* opts = NULL;
     if (src == SRC_ROMSLAB) {
@@ -2183,7 +2237,11 @@ static char* build_game_detail_ex(int gid, int refresh, int* status_out, vcurl_t
             free(html);
             if (!refresh) {
                 char* stale = read_detail_cache_ver(cache_path, 1);
-                if (stale) { *status_out = 200; return stale; }
+                if (stale) {
+                    if (detail_json_ok(stale)) { *status_out = 200; return stale; }
+                    free(stale);
+                    unlink(cache_path);
+                }
             }
             *status_out = (hstatus == 404 || hstatus == 410) ? (int)hstatus : 502;
             return NULL;
@@ -2204,7 +2262,11 @@ static char* build_game_detail_ex(int gid, int refresh, int* status_out, vcurl_t
             free(body);
             if (!refresh) {
                 char* stale = read_detail_cache_ver(cache_path, 1);
-                if (stale) { *status_out = 200; return stale; }
+                if (stale) {
+                    if (detail_json_ok(stale)) { *status_out = 200; return stale; }
+                    free(stale);
+                    unlink(cache_path);
+                }
             }
             *status_out = (bst == 404 || bst == 410) ? (int)bst : 502;
             return NULL;
@@ -2479,6 +2541,7 @@ typedef struct {
     long long started_ms;
     pthread_t thread;
     int thread_started;
+    int thread_running; /* 1 until the worker wrapper has fully returned */
 } job_t;
 
 #define MAX_JOBS 12
@@ -2719,9 +2782,10 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
     int wait_s = cdv[0] ? atoi(cdv) : 5;
     if (wait_s < 0) wait_s = 0;
     if (wait_s > 30) wait_s = 30;
-    for (int i = 0; i <= wait_s; i++) {
+    /* Sleep out the countdown in 100 ms slices so cancel/pause stops quickly. */
+    for (int i = 0; i < wait_s * 10; i++) {
         if (cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
-        usleep(1000000);
+        usleep(100000);
     }
     if (cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
 
@@ -2790,13 +2854,27 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
         if (rc == CURLE_ABORTED_BY_CALLBACK && cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
         if (rc == CURLE_ABORTED_BY_CALLBACK) { snprintf(err, errcap, "filekeeper step timed out"); goto done; }
         if (rc == CURLE_OK) {
-            if ((last_status == 301 || last_status == 302 || last_status == 303 || last_status == 307) && hc.location[0] &&
-                (!strncasecmp(hc.location, "http://", 7) || !strncasecmp(hc.location, "https://", 8))) {
-                snprintf(out_url, outcap, "%s", hc.location);
-                got = 1;
-            } else if (last_status == 200 && fk_find_url_in_body(m.data, out_url, outcap)) {
-                got = 1;
+            if ((last_status == 301 || last_status == 302 || last_status == 303 || last_status == 307 ||
+                 last_status == 308) && hc.location[0]) {
+                if (!strncasecmp(hc.location, "http://", 7) || !strncasecmp(hc.location, "https://", 8)) {
+                    snprintf(out_url, outcap, "%s", hc.location);
+                    got = 1;
+                } else if (hc.location[0] == '/') {
+                    /* relative redirect: anchor it to the scheme+host of the page */
+                    const char* sc = strstr(effective, "://");
+                    const char* sl = sc ? strchr(sc + 3, '/') : NULL;
+                    if (sc && sl) {
+                        int bl = (int)(sl - effective);
+                        if (bl > 0 && bl < (int)sizeof effective) {
+                            char base[1024];
+                            snprintf(base, sizeof base, "%.*s", bl, effective);
+                            snprintf(out_url, outcap, "%s%s", base, hc.location);
+                            got = out_url[0] != 0;
+                        }
+                    }
+                }
             }
+            if (!got && last_status == 200 && fk_find_url_in_body(m.data, out_url, outcap)) got = 1;
         }
         if (!got) slog("filekeeper %s step: rc=%d (%s) HTTP %ld", mode == 0 ? "GET" : "POST", (int)rc,
                        curl_easy_strerror(rc), last_status);
@@ -2854,8 +2932,8 @@ static int resolve_pixeldrain(const char* share_url, volatile int* cancel, char*
  * action=file-url) answers over plain HTTP with a direct Range-capable URL. */
 static int resolve_dlarchive(const char* share_url, volatile int* cancel, char* out_url, size_t outcap,
                              char* err, size_t errcap) {
-    (void)cancel;
     out_url[0] = 0;
+    if (cancel && *cancel) { snprintf(err, errcap, "cancelled"); return -1; }
     char safe_url[2400];
     clean_url(share_url, safe_url, sizeof safe_url);
     share_url = safe_url;
@@ -2878,16 +2956,39 @@ static int resolve_dlarchive(const char* share_url, volatile int* cancel, char* 
     }
     char api[320];
     snprintf(api, sizeof api, DLARCHIVE_API "?action=file-url&id=%s", id);
-    char* body = NULL;
-    size_t blen = 0;
+    /* Cancellable GET: a cancel during resolution must not leave the worker
+       blocked in curl for up to 30 s (it used to delay slot cleanup). */
+    CURL* c = curl_new();
+    if (!c) { snprintf(err, errcap, "curl init failed"); return -1; }
+    membuf_t m;
+    memset(&m, 0, sizeof m);
+    m.max = 256 * 1024;
+    m.cap = 8192;
+    m.data = malloc(m.cap);
+    if (!m.data) { curl_dispose(c); snprintf(err, errcap, "out of memory"); return -1; }
+    m.data[0] = 0;
+    curl_common(c, 30);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
+    curl_easy_setopt(c, CURLOPT_URL, api);
+    resolver_ctl_t rctl;
+    resolver_ctl_apply(c, &rctl, cancel, 30);
+    CURLcode rc = curl_easy_perform(c);
     long st = 0;
-    if (curl_get_mem(api, &body, &blen, &st, 30, 256 * 1024) != 0 || st != 200 || !body) {
-        snprintf(err, errcap, "dlarchive api: HTTP %ld", st);
-        free(body);
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
+    curl_dispose(c);
+    if (rc == CURLE_ABORTED_BY_CALLBACK && cancel && *cancel) {
+        free(m.data);
+        snprintf(err, errcap, "cancelled");
         return -1;
     }
-    cJSON* root = cJSON_ParseWithLength(body, blen);
-    free(body);
+    if (rc != CURLE_OK || st != 200 || !m.data) {
+        snprintf(err, errcap, "dlarchive api: HTTP %ld", st);
+        free(m.data);
+        return -1;
+    }
+    cJSON* root = cJSON_ParseWithLength(m.data, m.len);
+    free(m.data);
     const char* url = root ? js(root, "url") : "";
     if (!root || !url || !*url) {
         snprintf(err, errcap, "dlarchive gave no direct link");
@@ -2915,6 +3016,7 @@ typedef struct {
     int truncate_on_200;
     int first_header_done;
     int restarted;
+    int write_errno; /* errno of a failed write() (ENOSPC etc.) */
     char disposition[512];
     long status;
 } dl_t;
@@ -2972,6 +3074,7 @@ static size_t dl_write(char* data, size_t size, size_t n, void* ud) {
         ssize_t w = write(d->fd, data + off, len - off);
         if (w <= 0) {
             if (errno == EINTR) continue;
+            d->write_errno = errno ? errno : EIO;
             return 0;
         }
         off += (size_t)w;
@@ -3059,6 +3162,10 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
             job_wait_if_paused(j);
             continue;
         }
+        if (d.write_errno == ENOSPC || d.write_errno == EDQUOT) {
+            snprintf(err, errcap, "not enough free space on the console - download stopped");
+            return -1;
+        }
         if (rc == CURLE_OK && (status == 200 || status == 206 || status == 416)) {
             long long size = 0;
             if (stat(part, &st) == 0) size = (long long)st.st_size;
@@ -3122,6 +3229,9 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
             usleep(200000);
             continue;
         }
+        /* An auth/not-found answer on a signed URL will not change by retrying
+           the same link (the FileKeeper caller re-resolves it once instead). */
+        if (status == 401 || status == 403 || status == 404 || status == 410) break;
         attempt++;
         if (attempt < 6) usleep(1000000u * (unsigned)(attempt > 4 ? 4 : attempt));
     }
@@ -3238,7 +3348,7 @@ static void sweep_archive_files(const char* dir) {
     closedir(d);
 }
 
-static void* job_thread(void* arg) {
+static void* job_thread_main(void* arg) {
     job_t* j = (job_t*)arg;
     int job_id = j->id;
     slog("job %d start: wp=%d kind=%s host=%s url=%.120s", job_id, j->wp_id, j->kind, j->host, j->option_url);
@@ -3412,6 +3522,19 @@ static void* job_thread(void* arg) {
     return NULL;
 }
 
+/* Worker entry: clears thread_running only after the body has fully returned
+   so create_job can safely recycle the slot without joining under g_jobs_lock
+   (joining a still-resolving/cancelling worker while holding the global jobs
+   lock froze /api/status, /api/jobs and new downloads for up to 30 seconds). */
+static void* job_thread(void* arg) {
+    job_t* j = (job_t*)arg;
+    job_thread_main(j);
+    pthread_mutex_lock(&g_jobs_lock);
+    j->thread_running = 0;
+    pthread_mutex_unlock(&g_jobs_lock);
+    return NULL;
+}
+
 static int create_job(int wp_id, const char* title, const char* url, const char* host, const char* kind,
                       const char* expected_filename, char* err, size_t errcap) {
     if (!url || !*url) { snprintf(err, errcap, "missing url"); return -1; }
@@ -3423,23 +3546,24 @@ static int create_job(int wp_id, const char* title, const char* url, const char*
     /* Multiple downloads can run side by side (each has its own thread/part
        file); the Downloads screen lets the user pause, resume or cancel any. */
     job_t* slot = NULL;
+    /* recycle a finished slot whose worker has completely exited */
     for (int i = 0; i < MAX_JOBS; i++) {
-        if (!g_jobs[i].used) { slot = &g_jobs[i]; break; }
+        int s = g_jobs[i].state;
+        if (g_jobs[i].used && !g_jobs[i].thread_running &&
+            (s == JS_DONE || s == JS_FAILED || s == JS_CANCELLED)) {
+            slot = &g_jobs[i];
+            break;
+        }
     }
     if (!slot) {
-        /* reuse an inactive finished slot */
         for (int i = 0; i < MAX_JOBS; i++) {
-            int s = g_jobs[i].state;
-            if (s == JS_DONE || s == JS_FAILED || s == JS_CANCELLED) {
-                if (g_jobs[i].thread_started) pthread_join(g_jobs[i].thread, NULL);
-                slot = &g_jobs[i];
-                break;
-            }
+            if (!g_jobs[i].used) { slot = &g_jobs[i]; break; }
         }
     }
     if (!slot) { pthread_mutex_unlock(&g_jobs_lock); snprintf(err, errcap, "too many active downloads"); return -1; }
     memset(slot, 0, sizeof *slot);
     slot->used = 1;
+    slot->thread_running = 1;
     slot->id = ++g_job_seq;
     slot->wp_id = wp_id;
     snprintf(slot->title, sizeof slot->title, "%s", title ? title : "");
@@ -3457,11 +3581,13 @@ static int create_job(int wp_id, const char* title, const char* url, const char*
     int id = slot->id;
     if (pthread_create(&slot->thread, NULL, job_thread, slot) != 0) {
         slot->used = 0;
+        slot->thread_running = 0;
         pthread_mutex_unlock(&g_jobs_lock);
         snprintf(err, errcap, "could not start download thread");
         return -1;
     }
     slot->thread_started = 1;
+    pthread_detach(slot->thread);
     pthread_mutex_unlock(&g_jobs_lock);
     return id;
 }
@@ -4311,12 +4437,22 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         int refresh = query && strstr(query, "refresh=1") != NULL;
         int status = 200;
         char* out = build_game_detail_json(wp_id, refresh, &status);
-        if (!out) { respond_err(fd, status, "post could not be loaded from romslab"); return; }
+        if (!out) { respond_err(fd, status, "the game page could not be loaded"); return; }
         cJSON* parsed = cJSON_ParseWithLength(out, strlen(out));
         free(out);
         if (parsed) {
             cJSON_DeleteItemFromObjectCaseSensitive(parsed, "installed");
             cJSON_AddBoolToObject(parsed, "installed", is_installed(wp_id));
+            /* also reorder options from older cached pages (written before
+               game-first ordering existed) */
+            cJSON* popts = cJSON_GetObjectItemCaseSensitive(parsed, "options");
+            if (popts && cJSON_IsArray(popts)) {
+                cJSON* dup = cJSON_Duplicate(popts, 1);
+                if (dup) {
+                    cJSON* ordered = order_options_game_first(dup);
+                    if (ordered) cJSON_ReplaceItemInObjectCaseSensitive(parsed, "options", ordered);
+                }
+            }
             respond_json(fd, 200, parsed);
             cJSON_Delete(parsed);
         } else {

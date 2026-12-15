@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.9.3-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.9.4-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99422-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -45,6 +45,58 @@ pages and files you ask it to, on your own network.
 ---
 
 ## Native PS5 app (`native/`)
+
+> **v2.9.4 — "press Cross and nothing happens" fixed, download hangs and stale
+> service fixed.**
+> - **Cross is never dropped any more.** On the detail screen a press was
+>   ignored whenever *any* background request (status/job poll, cover fetch)
+>   currently owned the app's single request slot, and it was silently
+>   swallowed if a status poll had briefly flagged the service offline. The
+>   press is now queued and the download starts the moment the slot frees; the
+>   hint shows *Starting…* until the service accepts it.
+> - **Start failures are visible.** A rejected/timed-out `POST /api/download`
+>   only wrote `app.d.err`, which the detail screen never drew when the game
+>   had download options — so the screen stayed exactly the same. The job panel
+>   now shows *Download failed* with the real reason (service error, connect
+>   failure, out of memory). The request body buffer was also doubled (8 KB) so
+>   long signed URLs can no longer truncate the JSON and come back as
+>   `bad json`.
+> - **Lost jobs no longer freeze the button.** If the console service restarts
+>   (job ids reset), a `404`/repeated poll failure now clears the tracked job
+>   instead of leaving the detail screen in a fake *downloading* state where
+>   Cross did nothing until you left the page.
+> - **Ocarina of Time Switch 2 pressed Cross downloaded the wrong file.** That
+>   romslab post lists a **Windows emulator `.rar` as "Update" first** and the
+>   actual game as *Mirror 2*. The detail screen defaulted to the first row, so
+>   Cross fetched a `selevet.exe` package that failed unpacking. Detail
+>   responses now list base GAME options before updates/DLC and the app selects
+>   the first GAME option by default.
+> - **Old service payloads are retired on app update.** An elfldr-spawned
+>   `switchd` keeps running after the app exits, so a manually replaced app
+>   (like the 2.9.2 → 2.9.3 move) kept talking to the previous service version
+>   and its old download bugs. The app now compares the service `version` from
+>   `/api/status` with its own and, once idle, stops it and starts the bundled
+>   payload again.
+> - **Catalogue end-of-list request storm fixed.** Scrolling to the bottom of
+>   a category with more than `MAX_ITEMS` games (e.g. Action, 2,954 games)
+>   requested the next page on every frame and never stored it (the array was
+>   full) — ~15 `/api/catalog` requests per second forever, saturating the
+>   service and leaving the request slot busy so button presses were dropped.
+>   Paging now stops cleanly when the list is full or the server returns no
+>   more items (`cat_done`), and the list holds up to 360 items. The first
+>   categories load also backs off 2 s when `/api/categories` fails instead of
+>   retrying every frame.
+> - **Service download hardening.** Job slots are recycled only after their
+>   worker has fully exited (threads are detached; no `pthread_join` under the
+>   global jobs lock, which could freeze `/api/status`, `/api/jobs` and new
+>   downloads for up to 30 s after cancelling a resolving job). dlarchive
+>   resolution is cancellable and FileKeeper's countdown checks cancel every
+>   100 ms. Detail caches are written atomically and corrupt caches are
+>   discarded and refetched instead of answering HTTP 500 forever. FileKeeper
+>   accepts relative/Location redirects (incl. 308); a signed URL that answers
+>   401/403/404/410 stops retrying immediately (FileKeeper re-resolves once);
+>   disk-full (`ENOSPC`) stops with "not enough free space on the console".
+> - Ships everything from v2.9.3 below (unique title ID `PPSA99422`).
 
 > **v2.9.3 — new unique title ID `PPSA99422` (one-time manual reinstall).**
 > - `PPSA99420` is already used by **PS5MC (Kodi)** and a fork listing on the

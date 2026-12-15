@@ -17,6 +17,70 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.9.4 changes
+
+- **Cross / "press X to download and nothing happens" fixed.** A Cross press on
+  the detail screen was dropped whenever a background request (status poll, jobs
+  poll, cover fetch) owned the single request slot, and was silently swallowed
+  if a status poll had flagged the service offline. Presses are now queued
+  (`start_dl_queued`) and run at the top of the next frame before any poll can
+  grab the slot; the hint shows *Starting…* meanwhile.
+- **Start failures are drawn.** `fail_download_start()` sets the job panel to
+  *Download failed* with the real error — previously a failed `POST
+  /api/download` only filled `app.d.err`, which `draw_detail()` never rendered
+  while the game had options. The POST body is built directly into the job's
+  8 KB `s1` (escaped buffers sized for worst-case titles/filenames), so long
+  signed URLs can no longer truncate the JSON into `bad json`. The start
+  request remembers which game (`job_pending_wp`) it belongs to, so switching
+  detail screens mid-POST cannot attribute the job to another game.
+- **Lost jobs no longer wedge the screen.** `J_JOB` HTTP 404 (service restarted,
+  job ids reset) or five consecutive poll failures call `job_lost()`, which
+  clears the tracked job and shows a failed panel so Cross works again. Before,
+  `app.job_state` stayed *downloading* forever and `job_active_now()` swallowed
+  every press.
+- **Ocarina of Time Switch 2 default option fixed.** `compose_detail_json()`
+  now orders base GAME options before updates/DLC (stable) and the app selects
+  the first GAME option when a detail page loads. romslab's OOT Switch 2 NUP
+  post lists a Windows emulator `.rar` ("Update") first and the real `.rar` as
+  "Mirror 2"; pressing Cross on the first row downloaded a `selevet.exe`
+  package that failed unpacking.
+- **Stale service after an app update is replaced.** `/api/status`'s `version`
+  is parsed and compared with `APP_VERSION`; if an elfldr-spawned `switchd`
+  from an older version is still serving (it outlives the title, so manual
+  folder updates kept the old download code), the app stops it once idle
+  (`POST /api/shutdown`) and streams the bundled payload again.
+- **Catalogue end-of-list request storm fixed.** In `main.c` the auto-paging
+  condition (`app.sel >= app.n - 6`) stayed true once the item array was full
+  (`MAX_ITEMS`), so `request_catalog(app.n, 1)` was started on every frame:
+  the server returned a page, `add = 0` stored nothing, and it repeated ~15
+  times per second forever. That burned the service (12k-game filter + qsort
+  per request) and kept `g_job` busy, dropping presses. Paging now checks
+  `app.n < MAX_ITEMS`, `!app.cat_done` (set when an append stores 0 items),
+  `request_catalog` refuses appends when full, `MAX_ITEMS` is 360, and the
+  initial `/api/categories` load backs off 2 s on failure instead of looping
+  every frame.
+- **Service download fixes.**
+  - Job slots are recycled only when `thread_running == 0`; worker threads are
+    detached and a wrapper clears the flag after `job_thread_main()` returned.
+    Removed `pthread_join` under `g_jobs_lock` — cancelling a resolving job and
+    starting another used to block every API call for up to the resolver
+    timeout.
+  - `resolve_dlarchive()` is now cancellable (raw curl with the resolver
+    cancel/watchdog callback), and `resolve_filekeeper()`'s countdown sleeps in
+    100 ms slices and checks cancel each slice (and no longer oversleeps by 1 s).
+  - `resolve_filekeeper()` accepts relative `Location` redirects and HTTP 308;
+    `download_to_file()` stops immediately on signed-URL 401/403/404/410
+    instead of retrying six times (the FileKeeper caller re-resolves once) and
+    reports `ENOSPC`/`EDQUOT` as "not enough free space on the console" without
+    retry.
+  - `write_detail_cache()` writes a temp file and renames it; cached detail
+    JSON is validated (`detail_json_ok`) before serving or using as stale
+    fallback, and corrupt caches are unlinked and refetched instead of causing
+    permanent HTTP 500 on that game.
+  - `/api/game` error text is source-neutral ("the game page could not be
+    loaded").
+- Version bumped to **2.9.4** (`contentVersion` `02.009.004`).
+
 ## v2.9.3 changes
 
 - **New unique title ID `PPSA99422`** (was `PPSA99420`, which is shared with
