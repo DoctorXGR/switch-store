@@ -288,24 +288,14 @@ int* sceNetErrnoLoc(void);
 
 void slog(const char* fmt, ...); /* from switchd.o when linked in-process */
 
+/* Bounded, cached resolver from dns_bound.c. The old path called
+   sceNetResolverStartNtoa(..., timeout=0, retry=0) directly, and a dropped
+   DNS reply could block a lookup (and the whole worker) for minutes. */
+int vb_resolve_ipv4(const char* host_in, unsigned int* out_addr, int wait_ms);
+
 static int resolve_ntoa(const char* hostname, unsigned int* addr) {
-    int pool = -1, res = -1, err = 0;
-    if ((pool = sceNetPoolCreate("", 0x4000, 0)) < 0) {
-        int* ep = sceNetErrnoLoc();
-        err = ep ? *ep : -1;
-        slog("netdb: sceNetPoolCreate failed (%d)", err);
-    } else if ((res = sceNetResolverCreate("", pool, 0)) < 0) {
-        int* ep = sceNetErrnoLoc();
-        err = ep ? *ep : -1;
-        slog("netdb: sceNetResolverCreate failed (%d)", err);
-    } else if (sceNetResolverStartNtoa(res, hostname, addr, 0, 0, 0) < 0) {
-        int* ep = sceNetErrnoLoc();
-        err = ep ? *ep : -1;
-        slog("netdb: resolve %s failed (%d)", hostname ? hostname : "?", err);
-    }
-    if (res >= 0) sceNetResolverDestroy(res);
-    if (pool >= 0) sceNetPoolDestroy(pool);
-    return err;
+    if (!hostname || !addr) return -1;
+    return vb_resolve_ipv4(hostname, addr, 0) == 0 ? 0 : -1;
 }
 
 static int resolve_aton(const unsigned int* addr, char* hostname, size_t size) {

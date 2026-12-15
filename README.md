@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.9.0-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.9.2-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99420-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -45,6 +45,66 @@ pages and files you ask it to, on your own network.
 ---
 
 ## Native PS5 app (`native/`)
+
+> **v2.9.2 — FileKeeper download error fixed, catalogue loading unblocked.**
+> - **Fixed `filekeeper page: URL using bad/illegal format or missing URL`.**
+>   Some romslab posts leave a trailing newline/space inside the download
+>   button's `href` (e.g. the *Zelda: Ocarina of Time* Mirror 2 link). libcurl
+>   rejects those with `CURLE_URL_MALFORMAT`. Scraped URLs are now trimmed and
+>   percent-encoded, cached URLs from older builds are cleaned again at download
+>   start, and HTML-escaped countdown attributes are decoded.
+> - **Stuck crawls / loading pages fixed at the root.** The atomic
+>   `pthread_rwlock` shim used for OpenSSL had a lost-wakeup bug: with two
+>   threads blocked in `wrlock()` the second one's waiter bit was erased when
+>   the first unlocked, so it spun forever inside a TLS handshake — no curl
+>   timeout, no progress callback, worker dead. It bit hardest when 10 crawl
+>   workers opened HTTPS at once. The lock now counts waiting writers and
+>   clears only the writer bit on unlock (verified on console: full 131-page
+>   crawl completed, `0 failed pages`).
+> - **Also in this release (first public build with the v2.9.1 fixes):**
+>   romslab WAF 502 handled with UA retry, failed crawl pages no longer abort
+>   the queue, a full-pass marker heals partial catalogues, the verifier can no
+>   longer pin itself on deleted post ids or starve other sources, and an empty
+>   catalogue retries every 8 s.
+> - **Bounded DNS + transfer watchdog.** Console name lookups now go through
+>   `sceNetResolverStartNtoa` with an explicit timeout/retry (the SDK libc
+>   default is 0/0, which can stall on a dropped reply) plus a short cache, and
+>   every catalogue/verifier transfer has a progress-callback watchdog that
+>   aborts stalled downloads past their timeout.
+> - **Detail pages open from cache again.** Upgrades accept both detail-cache
+>   versions (v4 and v5) instead of invalidating thousands of cached pages, a
+>   stale cache is served if the live fetch fails, and detail fetches time out
+>   in 18 s instead of 30 s. The app shows the loading state while a page is
+>   queued, not a false "no links" message.
+> - **In-process service hardening.** The parked curl-handle pool was raised and
+>   can no longer fall into `curl_easy_cleanup` (which blocks for minutes in the
+>   title runtime) when full.
+
+> **v2.9.1 — empty store and "wrong version number" download failures fixed.**
+> - **Empty store fixed.** romslab's WAF started answering the old
+>   `Chrome/131` User-Agent with HTTP 502, and the crawler treated any single
+>   failed page as a global stop — so one bad page skipped every remaining
+>   source and left the catalogue empty. The UA is now Chrome/140, and HTTP
+>   403/429/502/503 retries once with a fallback UA. Failed crawl pages are
+>   retried individually and never abort the rest of the queue.
+> - **Crawl heals old installs.** A full-pass marker is persisted once all
+>   sources complete; including the WP count probes, and a catalogue that ends
+>   up empty retries every 8 s instead of staying blank until the app restarts.
+>   A missing marker (fresh install or any older catalog) triggers one full
+>   crawl of all five sources so previously partial catalogues complete.
+> - **Verifier can't stall.** A valid WP batch response that omits deleted
+>   post ids now excludes them instead of re-requesting the same missing batch
+>   forever. Batch sources rotate round-robin with per-source failure backoff,
+>   and single-game verification (romslab) still runs while a batch source is
+>   down. Posts answering 404/410 are excluded once instead of retried forever.
+> - **Downloads fixed on consoles where FileKeeper's gateway answers plain
+>   HTTP.** `SSL connect error ... wrong version number` means the direct
+>   `edge01.fetchio.cc` / `dlproxy.uk` URL spoke plain HTTP on the HTTPS port;
+>   the download now retries the same signed URL over `http://` automatically.
+>   FileKeeper resolution also tries the bodyless GET form first (some 13.60
+>   consoles get 401/403/429 on the form POST) with POST as fallback, and a
+>   failed FileKeeper download re-resolves the share page once for a fresh
+>   signed link.
 
 > **v2.9.0 — runs on other people's consoles, with or without `elfldr`.**
 > - **Fixed "connect failed (61)" + empty logs on non-dev consoles.** The app

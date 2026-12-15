@@ -11,6 +11,16 @@
 // switchd links with --wrap=pthread_rwlock_* so the OpenSSL calls never reach
 // libkernel: the lock state lives in the pthread_rwlock_t word itself and is
 // driven with GCC atomics only. No syscalls, nothing to exhaust.
+//
+// State word layout (32 bits):
+//   bits  0..19  active readers
+//   bit   20     writer holds the lock
+//   bits  21..31 waiting writers (count; each waiter owns one unit)
+// A single "waiter" bit is NOT enough: with two blocked writers the second
+// one's waiter bit could be cleared by the first writer's unlock, leaving the
+// loser spinning forever in wrlock() - that wedged libcurl threads inside
+// OpenSSL handshakes (10 workers connecting at once) and made crawls/requests
+// hang indefinitely with no timeout. Counting waiters fixes that.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -20,12 +30,13 @@
 #include <string.h>
 #include <unistd.h>
 
-#define RL_WRITER  0x40000000u
-#define RL_WAITER  0x80000000u
-#define RL_READERS 0x3FFFFFFFu
+#define RL_READERS     0x000FFFFFu /* 20 bits */
+#define RL_WRITER      0x00100000u /* bit 20 */
+#define RL_WAIT_MASK   0xFFE00000u /* bits 21..31 */
+#define RL_WAIT_UNIT   0x00200000u /* one waiting writer */
 
-static inline uint32_t rl_load(pthread_rwlock_t* lock) {
-    return __atomic_load_n((uint32_t*)(void*)lock, __ATOMIC_ACQUIRE);
+static inline uint32_t rl_load(uint32_t* w) {
+    return __atomic_load_n(w, __ATOMIC_ACQUIRE);
 }
 
 static void rl_backoff(unsigned* spins) {
@@ -55,8 +66,9 @@ int __wrap_pthread_rwlock_rdlock(pthread_rwlock_t* lock) {
     uint32_t* w = (uint32_t*)(void*)lock;
     unsigned spins = 0;
     for (;;) {
-        uint32_t v = __atomic_load_n(w, __ATOMIC_ACQUIRE);
-        if (v & (RL_WRITER | RL_WAITER)) {
+        uint32_t v = rl_load(w);
+        /* writer active or writers waiting: block new readers (writer pref) */
+        if (v & (RL_WRITER | RL_WAIT_MASK)) {
             rl_backoff(&spins);
             continue;
         }
@@ -69,11 +81,14 @@ int __wrap_pthread_rwlock_wrlock(pthread_rwlock_t* lock) {
     if (!lock) return EINVAL;
     uint32_t* w = (uint32_t*)(void*)lock;
     unsigned spins = 0;
-    __atomic_fetch_or(w, RL_WAITER, __ATOMIC_RELAXED);
+    __atomic_fetch_add(w, RL_WAIT_UNIT, __ATOMIC_RELAXED);
     for (;;) {
-        uint32_t v = __atomic_load_n(w, __ATOMIC_ACQUIRE);
-        if (v == RL_WAITER) {
-            if (__atomic_compare_exchange_n(w, &v, RL_WRITER, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+        uint32_t v = rl_load(w);
+        /* no active readers and no writer: take the lock, consuming my wait
+           unit (other waiting writers keep theirs) */
+        if (!(v & RL_READERS) && !(v & RL_WRITER) && (v & RL_WAIT_MASK)) {
+            uint32_t nv = (v - RL_WAIT_UNIT) | RL_WRITER;
+            if (__atomic_compare_exchange_n(w, &v, nv, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
         }
         rl_backoff(&spins);
     }
@@ -82,8 +97,8 @@ int __wrap_pthread_rwlock_wrlock(pthread_rwlock_t* lock) {
 int __wrap_pthread_rwlock_tryrdlock(pthread_rwlock_t* lock) {
     if (!lock) return EINVAL;
     uint32_t* w = (uint32_t*)(void*)lock;
-    uint32_t v = __atomic_load_n(w, __ATOMIC_ACQUIRE);
-    if (v & (RL_WRITER | RL_WAITER)) return EBUSY;
+    uint32_t v = rl_load(w);
+    if (v & (RL_WRITER | RL_WAIT_MASK)) return EBUSY;
     if (__atomic_compare_exchange_n(w, &v, v + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
     return EBUSY;
 }
@@ -99,13 +114,18 @@ int __wrap_pthread_rwlock_trywrlock(pthread_rwlock_t* lock) {
 int __wrap_pthread_rwlock_unlock(pthread_rwlock_t* lock) {
     if (!lock) return EINVAL;
     uint32_t* w = (uint32_t*)(void*)lock;
-    uint32_t v = __atomic_load_n(w, __ATOMIC_ACQUIRE);
+    uint32_t v = rl_load(w);
     if (v & RL_WRITER) {
-        __atomic_store_n(w, 0u, __ATOMIC_RELEASE);
-        return 0;
+        /* clear only the writer bit; keep waiting-writer units intact so the
+           next blocked writer can take over */
+        for (;;) {
+            uint32_t nv = v & ~RL_WRITER;
+            if (__atomic_compare_exchange_n(w, &v, nv, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return 0;
+        }
     }
     for (;;) {
         if ((v & RL_READERS) == 0) return 0;
-        if (__atomic_compare_exchange_n(w, &v, v - 1, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return 0;
+        uint32_t nv = v - 1; /* only decrements the reader count */
+        if (__atomic_compare_exchange_n(w, &v, nv, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return 0;
     }
 }

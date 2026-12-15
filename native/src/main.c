@@ -35,7 +35,7 @@
 #include "browser_dialog.h"
 #include "audio.h"
 
-#define APP_VERSION "2.9.0"
+#define APP_VERSION "2.9.2"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is
@@ -112,7 +112,7 @@ typedef struct {
 } cat_item_t;
 
 typedef struct {
-    char url[1100];
+    char url[2400];
     char label[200];
     char host[40];
     char kind[12];
@@ -239,6 +239,7 @@ typedef struct {
     /* status */
     int catalog_count, crawling, crawl_page, crawl_pages, crawl_total, installed_count;
     int verifying, verify_pending, catalog_total;
+    char crawl_err[200];
     double free_bytes, total_bytes;
     int free_known;
 
@@ -1258,7 +1259,7 @@ static void send_start_download(void) {
     if (!j) return;
     /* Build request body into s1, then add a dedicated flag via kind. We use a small
        trick: J_START_DL handler reads the body from s1 verbatim. */
-    char e_url[1300], e_title[320], e_host[80], e_kind[40], e_fn[300], body[4096];
+    char e_url[2600], e_title[320], e_host[80], e_kind[40], e_fn[300], body[6400];
     if (app.autotest_mode) {
         json_escape_str(app.autotest_url, e_url, sizeof e_url);
         snprintf(e_title, sizeof e_title, "Capture Test");
@@ -1552,6 +1553,7 @@ static void consume_job(job_t* j) {
             app.verifying = j->s_verifying;
             app.verify_pending = j->s_vpending;
             app.catalog_total = j->s_cattotal;
+            snprintf(app.crawl_err, sizeof app.crawl_err, "%s", j->s_cerr);
             app.busy_jobs = j->s_busy_jobs;
             snprintf(app.upd_state, sizeof app.upd_state, "%s", j->s_upd_state);
             snprintf(app.upd_version, sizeof app.upd_version, "%s", j->s_upd_version);
@@ -2450,6 +2452,10 @@ static void draw_catalog(void) {
                                app.catalog_total > 0 ? (double)(app.catalog_total - app.verify_pending) / app.catalog_total : 0,
                                C_WHITE);
             ui_text_center(F_SMALL, 1110, 584, "Only games with an automatic console download are kept.", C_TEXT3);
+        } else if (app.catalog_count == 0 && app.crawl_err[0]) {
+            ui_text_center(F_H1, 1110, 430, "Catalogue could not refresh", C_TEXT);
+            ui_text_center(F_SM, 1110, 500, app.crawl_err, C_TEXT3);
+            ui_text_center(F_SMALL, 1110, 560, "The store retries automatically - check the console's internet connection.", C_TEXT3);
         } else if (app.gen_loaded == app.gen) {
             ui_text_center(F_H1, 1110, 460, "Nothing in this category yet", C_TEXT);
             ui_text_center(F_SM, 1110, 528, "Pick another category on the left.", C_TEXT3);
@@ -2803,12 +2809,13 @@ static void draw_detail(void) {
     if (d->nopts == 0) {
         int ph = 86;
         ui_round_rect(x, list_y, w, ph, 16, C_FIELD);
-        const char* msg = app.detail_pending == d->id ? "Loading the download links…"
-                                                        : d->err[0]          ? d->err
-                                                                             : "No console-downloadable links on this game's page.";
-        uint32_t mc = d->err[0] ? C_AMBER : C_TEXT2;
+        int loading = (app.detail_pending == d->id || app.detail_need == d->id);
+        const char* msg = loading ? "Loading the download links…"
+                          : d->err[0] ? d->err
+                                      : "No console-downloadable links on this game's page.";
+        uint32_t mc = (d->err[0] && !loading) ? C_AMBER : C_TEXT2;
         ui_text(F_SM, x + 28, list_y + (ph - ui_text_h(F_SM)) / 2 - 1, msg, mc);
-        if (app.detail_pending == d->id && !g_job) {
+        if (loading) {
             /* spinner dots while waiting */
             double t = now_sec();
             for (int i = 0; i < 3; i++) {
@@ -2842,7 +2849,8 @@ static void draw_detail(void) {
         hints[nh++] = (hint_t){BTN_OPTIONS, BTN_NONE, "Library"};
         hints[nh++] = (hint_t){BTN_SQUARE, BTN_NONE, "Downloads"};
     } else {
-        const char* cross_lbl = d->nopts == 0 && !app.detail_pending ? "Retry" : "Download";
+        int loading_opts = (app.detail_pending == d->id || app.detail_need == d->id);
+        const char* cross_lbl = d->nopts == 0 && !loading_opts ? "Retry" : "Download";
         hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, cross_lbl};
         if (d->nopts > 0) hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Choose link"};
         hints[nh++] = (hint_t){BTN_CIRCLE, BTN_NONE, "Back"};

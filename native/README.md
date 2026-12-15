@@ -17,6 +17,69 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.9.2 changes
+
+- **FileKeeper "URL using bad/illegal format or missing URL" fixed.** romslab
+  posts sometimes carry a trailing newline/space inside a download button's
+  `href`; `clean_url()` now trims surrounding whitespace, strips control bytes
+  and percent-encodes characters libcurl rejects (spaces, quotes, angles,
+  backslash, non-ASCII) both when parsing post HTML and defensively in
+  `create_job()` / the FileKeeper, Pixeldrain and dlarchive resolvers. The
+  countdown tag's `data-referer` is HTML-unescaped and anchor parsing handles
+  whitespace after `<a` and quoted attributes properly.
+- **Stuck loading pages / empty catalogue (v2.9.1 fixes now shipped):** UA
+  fallback retry on 403/429/502/503, crawl pages retry individually and never
+  abort the queue, `crawl.done` full-pass marker, empty catalogue retries every
+  8 s, verifier no longer pins on missing batch ids, per-source backoff and
+  rotation, 404/410 posts excluded once. (v2.9.1 was built but never released.)
+- **Detail cache compatibility.** `read_detail_cache()` accepts both cacheV 4
+  and 5, so upgrading does not throw away verified pages; if a live fetch fails
+  a previously cached page is still served. Detail timeouts reduced 30s -> 18s.
+- **Root cause of stuck crawls / stuck loading pages: rwlock shim lost wakeup.**
+  `rwlock_shim.c` used one `RL_WAITER` bit. When two threads blocked in
+  `wrlock()` (common with 10 crawl workers / 16 verifier workers doing TLS at
+  once), the winner's `unlock` stored `0`, erasing the second writer's waiter
+  bit; the loser then looped forever comparing `v == RL_WAITER` and never
+  returned from OpenSSL -> libcurl, so neither CURLOPT_TIMEOUT nor the
+  progress callback ever fired. Replaced with a counted-waiting-writers word
+  (20 reader bits, 1 writer bit, 11 waiter-count bits); writer unlock clears
+  only the writer bit. Released as part of v2.9.2.
+- **Bounded DNS.** `dns_bound.c` resolves hosts through
+  `sceNetResolverStartNtoa(..., 3000000us, retry=1)` on a worker thread with a
+  bounded caller wait, de-duplication and a 10 min success / 1 s failure cache.
+  The payload build wraps `getaddrinfo` (`dns_wrap.c`, `--wrap=getaddrinfo`)
+  and builds the `addrinfo` itself; the in-process `compat_svc.c` getaddrinfo
+  calls `vb_resolve_ipv4`. (The SDK libc passes timeout/retry 0/0, which can
+  block for minutes on a lost DNS reply; PS5's timeout argument is in
+  microseconds - values under 1 s return EINVAL.)
+- **Transfer watchdog.** `curl_get_mem`, `vcurl_get`, `probe_wp_totals_url` and
+  the FileKeeper resolver attach an xferinfo deadline (timeout + 15 s) that
+  aborts a stalled transfer, because CURLOPT_TIMEOUT was seen not to fire on
+  some console stalls.
+- **In-process service robustness.** `CURL_PARK_MAX` 24 -> 48 and, when the
+  park is full, `curl_dispose()` leaks the handle instead of calling
+  `curl_easy_cleanup()` (blocks for minutes inside the title runtime).
+- Catalogue is persisted every 100 verification steps (was 20) to reduce I/O
+  stalls on the console during the initial verify pass.
+
+## v2.9.1 changes
+
+- **Empty store fixed (romslab WAF + crawler abort).** romslab's WAF returns
+  HTTP 502 for the old `Chrome/131` User-Agent; use Chrome/140 and retry once
+  with a minimal UA on 403/429/502/503. Crawl pages retry individually and a
+  failed page no longer sets a global error that skipped every remaining crawl
+  job. A persistent `crawl.done` marker makes old partial catalogues run one
+  full crawl; an empty catalogue retries every 8s instead of staying blank.
+- **Verifier no longer stalls.** Missing ids in a valid WP batch response are
+  excluded instead of being re-requested forever; batch sources rotate with
+  per-source backoff while single verification (romslab) keeps working; 404/410
+  posts are excluded once. `DETAIL_CACHE_V` bumped to 5 to drop stale caches.
+- **Download TLS fallback.** On `SSL routines::wrong version number` against an
+  `https://` FileKeeper gateway (fetchio.cc / dlproxy.uk gateways answer plain
+  HTTP on some console networks) the same signed URL is retried over `http://`.
+  FileKeeper resolution tries GET-with-query first, POST as fallback, and a
+  failed FileKeeper download re-resolves once for a fresh signed link.
+
 ## v2.9.0 changes
 
 - **Works on other consoles' setups.** Two assumptions only held on the dev

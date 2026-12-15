@@ -18,7 +18,7 @@ if [ ! -f "$BUILD/sqlite3.o" ] || [ "$SVC/vendor/sqlite/sqlite3.c" -nt "$BUILD/s
     echo "compiling sqlite3..."
     "$CC" -std=c11 -O2 -w -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_THREADSAFE=1 -DSQLITE_TEMP_STORE=3 -DSQLITE_DEFAULT_MEMSTATUS=0 -I"$SVC/vendor/sqlite" -c "$SVC/vendor/sqlite/sqlite3.c" -o "$BUILD/sqlite3.o"
 fi
-for f in switchd extract cookies rwlock_shim; do
+for f in switchd extract cookies rwlock_shim dns_bound dns_wrap; do
     echo "compiling $f.c..."
     "$CC" $CFLAGS -c "$SVC/$f.c" -o "$BUILD/$f.o"
 done
@@ -28,8 +28,10 @@ echo "linking switchd.elf..."
 # OpenSSL 3.5.x takes pthread_rwlock_* for every SSL_CTX; libkernel's rwlock
 # init fails after a while on the console and every new TLS handshake becomes
 # "SSL connect error". rwlock_shim.c replaces those calls with atomics.
-"$CC" -O2 "$BUILD/switchd.o" "$BUILD/extract.o" "$BUILD/cookies.o" "$BUILD/rwlock_shim.o" "$BUILD/cJSON.o" "$BUILD/sqlite3.o" \
+"$CC" -O2 "$BUILD/switchd.o" "$BUILD/extract.o" "$BUILD/cookies.o" "$BUILD/rwlock_shim.o" \
+    "$BUILD/dns_bound.o" "$BUILD/dns_wrap.o" "$BUILD/cJSON.o" "$BUILD/sqlite3.o" \
     -o "$BUILD/switchd.elf" \
+    -Wl,--wrap=getaddrinfo \
     -Wl,--wrap=pthread_rwlock_init -Wl,--wrap=pthread_rwlock_destroy \
     -Wl,--wrap=pthread_rwlock_rdlock -Wl,--wrap=pthread_rwlock_wrlock \
     -Wl,--wrap=pthread_rwlock_tryrdlock -Wl,--wrap=pthread_rwlock_trywrlock \

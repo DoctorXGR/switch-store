@@ -1,4 +1,4 @@
-﻿// Switch Store console service (switchd) - runs as a PS5 payload started by
+// Switch Store console service (switchd) - runs as a PS5 payload started by
 // the console's elfldr (port 9021) or any payload loader. Everything is
 // fetched on the console: romslab catalogue + covers + post links, console-side
 // FileKeeper/Pixeldrain link resolution, direct HTTPS downloads and archive
@@ -35,7 +35,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.0"
+#define SVC_VERSION "2.9.2"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -49,7 +49,7 @@
    April 2026; older posts are DataNodes-only and cannot be resolved on the
    console, so they are excluded without fetching every old post. */
 #define ROMSLAB_CUTOFF_DATE "2026-04-18"
-#define DETAIL_CACHE_V "4"
+#define DETAIL_CACHE_V "5"
 /* Multi-source catalogue (2.5.0). Global game ids are src * SRC_BASE + postId,
    so romslab ids stay unchanged (src 0) and every other source gets its own
    band. Old nswvault/1Fichier ids (1000000 + post) sit in the purge band
@@ -62,7 +62,11 @@ enum { SRC_ROMSLAB = 0, SRC_DLARCHIVE = 1, SRC_NSWITCHROMS = 2, SRC_ROMSNS = 3, 
 #define SITE_NSWITCHROMS "https://nswitchroms.net"
 #define SITE_ROMSNS "https://romsns.net"
 #define SITE_ROMSSWITCH "https://romsswitch.com"
-#define UA_CHROME "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+/* Chrome/131 is rejected with HTTP 502 by romslab's WAF (Dec 2026); use a
+   current browser version. HTTP 403/429/502/503 also retries with UA_SIMPLE
+   so a future WAF rule change does not take the catalogue down again. */
+#define UA_CHROME "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+#define UA_SIMPLE "Mozilla/5.0"
 /* Hostinger's hcdn (romsswitch.com) answers WP REST requests that have no
    browser-like Accept header with a 403 "Just a moment..." bot check, so
    always send one. */
@@ -264,7 +268,7 @@ static void curl_common(CURL* c, int timeout) {
    Inside the native title (SWITCHD_INPROC) curl_easy_cleanup() blocks for a
    long time while tearing down a TLS connection, so handles are reset and
    parked here, then reused by curl_new(). */
-#define CURL_PARK_MAX 24
+#define CURL_PARK_MAX 48
 static CURL* g_curl_park[CURL_PARK_MAX];
 static int g_curl_park_n;
 static pthread_mutex_t g_curl_park_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -286,12 +290,16 @@ static void curl_dispose(CURL* c) {
     pthread_mutex_lock(&g_curl_park_lock);
     if (g_curl_park_n < CURL_PARK_MAX) {
         g_curl_park[g_curl_park_n++] = c;
-        c = NULL;
+        pthread_mutex_unlock(&g_curl_park_lock);
+        return;
     }
     pthread_mutex_unlock(&g_curl_park_lock);
-    if (!c) return;
-#endif
+    /* curl_easy_cleanup blocks for minutes in the title runtime; leaking one
+       handle when the park is full is far better than wedging a worker. */
+    return;
+#else
     curl_easy_cleanup(c);
+#endif
 }
 
 /* Reusable easy-handle pool: covers and API calls keep their HTTP keep-alive
@@ -347,6 +355,37 @@ static void curl_pool_release(CURL* c) {
     curl_dispose(c); /* pool was full: this handle was temporary */
 }
 
+/* Progress-callback watchdog. On the console libcurl's own CURLOPT_TIMEOUT
+   has been seen not to fire on a few stalled transfers (a worker stayed in
+   curl_easy_perform for minutes, leaving the crawl on its last pages forever).
+   The transfer progress callback does run during those stalls, so abort the
+   transfer hard once it has outlived its timeout by a grace period. */
+typedef struct {
+    long long start;
+    int limit_s;
+} curl_wd_t;
+
+static int curl_wd_cb(void* ud, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
+    (void)a; (void)b; (void)c; (void)d;
+    curl_wd_t* w = (curl_wd_t*)ud;
+    if (w->limit_s > 0 && now_ms() - w->start >= (long long)w->limit_s * 1000) return 1;
+    return 0;
+}
+
+static void curl_wd_apply(CURL* c, curl_wd_t* w, int limit_s) {
+    w->start = now_ms();
+    w->limit_s = limit_s;
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, curl_wd_cb);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, w);
+}
+
+static void curl_wd_clear(CURL* c) {
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, NULL);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, NULL);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 1L);
+}
+
 /* GET a URL into memory. Returns 0 on transport success (check *status). */
 static int curl_get_mem(const char* url, char** out, size_t* outlen, long* status, int timeout, size_t maxbytes) {
     *out = NULL;
@@ -362,16 +401,34 @@ static int curl_get_mem(const char* url, char** out, size_t* outlen, long* statu
     m.cap = 16384;
     m.data[0] = 0;
     char ebuf[CURL_ERROR_SIZE];
-    ebuf[0] = 0;
-    curl_easy_setopt(c, CURLOPT_TIMEOUT, (long)timeout);
-    curl_easy_setopt(c, CURLOPT_URL, url);
-    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
-    curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
-    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, ebuf);
-    CURLcode rc = curl_easy_perform(c);
+    CURLcode rc = CURLE_OK;
     long st = 0;
-    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
-    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, NULL);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        m.len = 0;
+        m.data[0] = 0;
+        ebuf[0] = 0;
+        curl_easy_setopt(c, CURLOPT_USERAGENT, attempt ? UA_SIMPLE : UA_CHROME);
+        curl_easy_setopt(c, CURLOPT_TIMEOUT, (long)timeout);
+        curl_easy_setopt(c, CURLOPT_URL, url);
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
+        curl_easy_setopt(c, CURLOPT_ERRORBUFFER, ebuf);
+        curl_wd_t wd;
+        curl_wd_apply(c, &wd, timeout + 15);
+        rc = curl_easy_perform(c);
+        curl_wd_clear(c);
+        if (rc == CURLE_ABORTED_BY_CALLBACK)
+            slog("curl_get_mem: watchdog aborted a stalled transfer after %ds url=%.140s", timeout + 15, url);
+        st = 0;
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
+        curl_easy_setopt(c, CURLOPT_ERRORBUFFER, NULL);
+        if (rc == CURLE_OK && attempt == 0 && (st == 403 || st == 429 || st == 502 || st == 503)) {
+            slog("curl_get_mem: HTTP %ld with primary UA, retrying with fallback UA url=%.140s", st, url);
+            continue;
+        }
+        break;
+    }
+    curl_easy_setopt(c, CURLOPT_USERAGENT, UA_CHROME);
     curl_pool_release(c);
     if (status) *status = st;
     if (rc != CURLE_OK) {
@@ -434,13 +491,29 @@ static int vcurl_get(vcurl_t* v, const char* url, char** out, size_t* outlen, lo
     *out = NULL;
     if (outlen) *outlen = 0;
     if (status) *status = 0;
-    v->m.len = 0;
-    v->m.data[0] = 0;
-    curl_easy_setopt(v->c, CURLOPT_URL, url);
-    curl_easy_setopt(v->c, CURLOPT_TIMEOUT, (long)timeout);
-    CURLcode rc = curl_easy_perform(v->c);
+    CURLcode rc = CURLE_OK;
     long st = 0;
-    curl_easy_getinfo(v->c, CURLINFO_RESPONSE_CODE, &st);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        v->m.len = 0;
+        v->m.data[0] = 0;
+        curl_easy_setopt(v->c, CURLOPT_USERAGENT, attempt ? UA_SIMPLE : UA_CHROME);
+        curl_easy_setopt(v->c, CURLOPT_URL, url);
+        curl_easy_setopt(v->c, CURLOPT_TIMEOUT, (long)timeout);
+        curl_wd_t wd;
+        curl_wd_apply(v->c, &wd, timeout + 15);
+        rc = curl_easy_perform(v->c);
+        curl_wd_clear(v->c);
+        if (rc == CURLE_ABORTED_BY_CALLBACK)
+            slog("vcurl_get: watchdog aborted a stalled transfer after %ds url=%.140s", timeout + 15, url);
+        st = 0;
+        curl_easy_getinfo(v->c, CURLINFO_RESPONSE_CODE, &st);
+        if (rc == CURLE_OK && attempt == 0 && (st == 403 || st == 429 || st == 502 || st == 503)) {
+            slog("vcurl_get: HTTP %ld with primary UA, retrying with fallback UA url=%.140s", st, url);
+            continue;
+        }
+        break;
+    }
+    curl_easy_setopt(v->c, CURLOPT_USERAGENT, UA_CHROME);
     if (status) *status = st;
     if (rc != CURLE_OK) {
         slog("vcurl_get: rc=%d (%s) url=%.140s", (int)rc, curl_easy_strerror(rc), url);
@@ -493,6 +566,8 @@ static pthread_mutex_t g_cat_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int g_crawling = 0;
 static volatile int g_crawl_page = 0, g_crawl_pages = 0, g_crawl_total = 0;
 static char g_crawl_err[200] = {0};
+static volatile int g_crawl_failed = 0;
+#define CRAWL_MARKER DATA_ROOT "/crawl.done"
 static double g_free_bytes = 0, g_total_bytes = 0;
 
 static void refresh_space(void) {
@@ -920,12 +995,29 @@ static void probe_wp_totals_url(const char* url, wp_totals_t* t) {
     if (!m.data) { curl_dispose(c); return; }
     m.cap = 8192;
     curl_common(c, 30);
-    curl_easy_setopt(c, CURLOPT_URL, url);
     curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, wp_totals_header);
     curl_easy_setopt(c, CURLOPT_HEADERDATA, t);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
-    curl_easy_perform(c);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        t->total = 0;
+        t->pages = 0;
+        m.len = 0;
+        m.data[0] = 0;
+        curl_easy_setopt(c, CURLOPT_USERAGENT, attempt ? UA_SIMPLE : UA_CHROME);
+        curl_easy_setopt(c, CURLOPT_URL, url);
+        curl_wd_t wd;
+        curl_wd_apply(c, &wd, 30 + 15);
+        CURLcode prc = curl_easy_perform(c);
+        curl_wd_clear(c);
+        if (prc == CURLE_ABORTED_BY_CALLBACK)
+            slog("probe: watchdog aborted a stalled transfer url=%.120s", url);
+        long st = 0;
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
+        if (prc == CURLE_OK && attempt == 0 && (st == 403 || st == 429 || st == 502 || st == 503)) continue;
+        break;
+    }
+    curl_easy_setopt(c, CURLOPT_USERAGENT, UA_CHROME);
     curl_dispose(c);
     free(m.data);
 }
@@ -1072,13 +1164,23 @@ static void crawl_page(int page, int* pages_out, int* total_out, int* added_out,
     size_t len = 0;
     long st = 0;
     *added_out = 0;
-    if (curl_get_mem(url, &body, &len, &st, 40, 32 * 1024 * 1024) != 0 || !body) {
-        snprintf(g_crawl_err, sizeof g_crawl_err, "network error page %d", page);
+    int fetched = 0;
+    for (int attempt = 0; attempt < 3 && !fetched; attempt++) {
         free(body);
-        return;
+        body = NULL;
+        len = 0;
+        st = 0;
+        if (curl_get_mem(url, &body, &len, &st, 40, 32 * 1024 * 1024) != 0 || !body) {
+            if (attempt < 2) { usleep(400000u * (unsigned)(attempt + 1)); continue; }
+            break;
+        }
+        if (st == 400) { *pages_out = page - 1; free(body); return; }
+        if (st == 200) { fetched = 1; break; }
+        if (st >= 500 && attempt < 2) { usleep(400000u * (unsigned)(attempt + 1)); continue; }
+        break;
     }
-    if (st == 400) { free(body); *pages_out = page - 1; return; }
-    if (st != 200) {
+    if (!fetched) {
+        __atomic_add_fetch(&g_crawl_failed, 1, __ATOMIC_RELAXED);
         snprintf(g_crawl_err, sizeof g_crawl_err, "romslab HTTP %ld page %d", st, page);
         free(body);
         return;
@@ -1087,6 +1189,7 @@ static void crawl_page(int page, int* pages_out, int* total_out, int* added_out,
     free(body);
     if (!root || !cJSON_IsArray(root)) {
         cJSON_Delete(root);
+        __atomic_add_fetch(&g_crawl_failed, 1, __ATOMIC_RELAXED);
         snprintf(g_crawl_err, sizeof g_crawl_err, "bad JSON page %d", page);
         return;
     }
@@ -1162,13 +1265,23 @@ static void crawl_dlarchive_page(int page, int* added_out) {
     size_t len = 0;
     long st = 0;
     *added_out = 0;
-    if (curl_get_mem(url, &body, &len, &st, 40, 32 * 1024 * 1024) != 0 || !body) {
-        snprintf(g_crawl_err, sizeof g_crawl_err, "network error dlarchive page %d", page);
+    int fetched = 0;
+    for (int attempt = 0; attempt < 3 && !fetched; attempt++) {
         free(body);
-        return;
+        body = NULL;
+        len = 0;
+        st = 0;
+        if (curl_get_mem(url, &body, &len, &st, 40, 32 * 1024 * 1024) != 0 || !body) {
+            if (attempt < 2) { usleep(400000u * (unsigned)(attempt + 1)); continue; }
+            break;
+        }
+        if (st == 400) { free(body); return; }
+        if (st == 200) { fetched = 1; break; }
+        if (st >= 500 && attempt < 2) { usleep(400000u * (unsigned)(attempt + 1)); continue; }
+        break;
     }
-    if (st == 400) { free(body); return; }
-    if (st != 200) {
+    if (!fetched) {
+        __atomic_add_fetch(&g_crawl_failed, 1, __ATOMIC_RELAXED);
         snprintf(g_crawl_err, sizeof g_crawl_err, "dlarchive HTTP %ld page %d", st, page);
         free(body);
         return;
@@ -1177,6 +1290,7 @@ static void crawl_dlarchive_page(int page, int* added_out) {
     free(body);
     if (!root || !cJSON_IsArray(root)) {
         cJSON_Delete(root);
+        __atomic_add_fetch(&g_crawl_failed, 1, __ATOMIC_RELAXED);
         snprintf(g_crawl_err, sizeof g_crawl_err, "bad dlarchive JSON page %d", page);
         return;
     }
@@ -1215,13 +1329,23 @@ static void crawl_wp_games_page(const char* base, int src, int page, const catma
     size_t len = 0;
     long st = 0;
     *added_out = 0;
-    if (curl_get_mem(url, &body, &len, &st, 40, 32 * 1024 * 1024) != 0 || !body) {
-        snprintf(g_crawl_err, sizeof g_crawl_err, "network error %s page %d", src_label(src), page);
+    int fetched = 0;
+    for (int attempt = 0; attempt < 3 && !fetched; attempt++) {
         free(body);
-        return;
+        body = NULL;
+        len = 0;
+        st = 0;
+        if (curl_get_mem(url, &body, &len, &st, 40, 32 * 1024 * 1024) != 0 || !body) {
+            if (attempt < 2) { usleep(400000u * (unsigned)(attempt + 1)); continue; }
+            break;
+        }
+        if (st == 400) { free(body); return; }
+        if (st == 200) { fetched = 1; break; }
+        if (st >= 500 && attempt < 2) { usleep(400000u * (unsigned)(attempt + 1)); continue; }
+        break;
     }
-    if (st == 400) { free(body); return; }
-    if (st != 200) {
+    if (!fetched) {
+        __atomic_add_fetch(&g_crawl_failed, 1, __ATOMIC_RELAXED);
         snprintf(g_crawl_err, sizeof g_crawl_err, "%s HTTP %ld page %d", src_label(src), st, page);
         free(body);
         return;
@@ -1230,6 +1354,7 @@ static void crawl_wp_games_page(const char* base, int src, int page, const catma
     free(body);
     if (!root || !cJSON_IsArray(root)) {
         cJSON_Delete(root);
+        __atomic_add_fetch(&g_crawl_failed, 1, __ATOMIC_RELAXED);
         snprintf(g_crawl_err, sizeof g_crawl_err, "bad %s JSON page %d", src_label(src), page);
         return;
     }
@@ -1304,7 +1429,7 @@ static void* crawl_worker(void* arg) {
             usleep(50000);
             continue;
         }
-        if (g_crawl_err[0]) continue;
+        /* One source/page failing must never abort the rest of the crawl. */
         int added = 0;
         int p = 0, t = 0;
         if (job.kind == 0) crawl_page(job.page, &p, &t, &added, g_crawl_quick);
@@ -1341,83 +1466,114 @@ static void* crawl_worker(void* arg) {
     return NULL;
 }
 
+static int crawl_marker_exists(void) {
+    struct stat st;
+    return stat(CRAWL_MARKER, &st) == 0;
+}
+
+static void crawl_marker_write(void) {
+    FILE* f = fopen(CRAWL_MARKER, "w");
+    if (f) {
+        fputs("ok\n", f);
+        fclose(f);
+    }
+}
+
 static void* crawl_thread(void* arg) {
     (void)arg;
-    g_crawling = 1;
-    g_crawl_err[0] = 0;
-    int existing = 0;
-    pthread_mutex_lock(&g_cat_lock);
-    existing = g_ngames;
-    pthread_mutex_unlock(&g_cat_lock);
-    int quick = existing > 0;
-    g_crawl_quick = quick;
-    slog("crawl start (%s, %d cached)", quick ? "refresh" : "full", existing);
+    for (;;) {
+        g_crawling = 1;
+        g_crawl_err[0] = 0;
+        g_crawl_failed = 0;
+        int existing = 0;
+        pthread_mutex_lock(&g_cat_lock);
+        existing = g_ngames;
+        pthread_mutex_unlock(&g_cat_lock);
+        /* A missing marker means no full crawl has ever completed (fresh
+           install or an older catalog loaded from before v2.9.1): do a full
+           pass over every source so a previously aborted crawl can heal. */
+        int have_marker = crawl_marker_exists();
+        int quick = existing > 0 && have_marker;
+        g_crawl_quick = quick;
+        slog("crawl start (%s, %d cached)", quick ? "refresh" : "full", existing);
 
-    g_ncjobs = 0;
-    g_cjob_next = 0;
-    g_cpages_done = 0;
-    g_crawl_page = 0;
-    g_crawl_enqueue_done = 0;
+        g_ncjobs = 0;
+        g_cjob_next = 0;
+        g_cpages_done = 0;
+        g_crawl_page = 0;
+        g_crawl_enqueue_done = 0;
 
-    /* 1. romslab first: with its page count known, workers start crawling
-       right away so games appear on screen within seconds. */
-    wp_totals_t wt;
-    probe_wp_totals(&wt);
-    int rs_total = (int)wt.total;
-    int rs_pages = rs_total > 0 ? (rs_total + 99) / 100 : (quick ? 3 : 101);
-    g_src_kind_pages[0] = rs_pages;
-    int rs_n = quick ? (rs_pages < 2 ? rs_pages : 2) : rs_pages;
-    for (int page = 1; page <= rs_n; page++) crawl_queue_add(0, page);
-    g_crawl_total = rs_total;
-    g_crawl_pages = g_ncjobs > 0 ? g_ncjobs : 1;
+        /* 1. romslab first: with its page count known, workers start crawling
+           right away so games appear on screen within seconds. */
+        wp_totals_t wt;
+        probe_wp_totals(&wt);
+        int rs_total = (int)wt.total;
+        int rs_pages = rs_total > 0 ? (rs_total + 99) / 100 : (quick ? 3 : 101);
+        g_src_kind_pages[0] = rs_pages;
+        int rs_n = quick ? (rs_pages < 2 ? rs_pages : 2) : rs_pages;
+        for (int page = 1; page <= rs_n; page++) crawl_queue_add(0, page);
+        g_crawl_total = rs_total;
+        g_crawl_pages = g_ncjobs > 0 ? g_ncjobs : 1;
 
-    pthread_t th[CRAWL_WORKERS];
-    int nth = 0;
-    for (int i = 0; i < CRAWL_WORKERS; i++) {
-        if (pthread_create(&th[i], NULL, crawl_worker, NULL) == 0) nth++;
-        else break;
+        pthread_t th[CRAWL_WORKERS];
+        int nth = 0;
+        for (int i = 0; i < CRAWL_WORKERS; i++) {
+            if (pthread_create(&th[i], NULL, crawl_worker, NULL) == 0) nth++;
+            else break;
+        }
+
+        /* 2. while romslab is being fetched, probe and queue the other sources
+           (their genre maps are loaded first). */
+        probe_wp_totals_url(DLARCHIVE "/wp-json/wp/v2/roms?per_page=1&_fields=id", &wt);
+        int dl_total = (int)wt.total;
+        int dl_pages = dl_total > 0 ? (dl_total + 99) / 100 : 0;
+        g_src_kind_pages[1] = dl_pages;
+        const char* web_base[3] = {SITE_NSWITCHROMS, SITE_ROMSNS, SITE_ROMSSWITCH};
+        int web_total[3] = {0, 0, 0};
+        int web_pages[3] = {0, 0, 0};
+        for (int i = 0; i < 3; i++) {
+            char u[300];
+            snprintf(u, sizeof u, "%s/wp-json/wp/v2/posts?per_page=1&_fields=id", web_base[i]);
+            probe_wp_totals_url(u, &wt);
+            web_total[i] = (int)wt.total;
+            web_pages[i] = web_total[i] > 0 ? (web_total[i] + 99) / 100 : 0;
+        }
+        g_crawl_total = rs_total + dl_total + web_total[0] + web_total[1] + web_total[2];
+        int dl_n = quick ? (dl_pages < 2 ? dl_pages : 2) : dl_pages;
+        if (dl_n > 0) load_romsns_slugcats(); /* genre join map for dlarchive posts */
+        for (int page = 1; page <= dl_n; page++) crawl_queue_add(1, page);
+        for (int s = 0; s < 3; s++) {
+            g_src_kind_pages[2 + s] = web_pages[s];
+            int wn = quick ? (web_pages[s] > 0 ? 1 : 0) : web_pages[s];
+            if (wn > 0) catmap_load(web_base[s], &g_web_cm[s]);
+            for (int page = 1; page <= wn; page++) crawl_queue_add(2 + s, page);
+        }
+        pthread_mutex_lock(&g_cjob_lock);
+        g_crawl_pages = g_ncjobs > 0 ? g_ncjobs : 1;
+        g_crawl_enqueue_done = 1;
+        pthread_mutex_unlock(&g_cjob_lock);
+
+        if (nth == 0) crawl_worker(NULL); /* fallback: do it on this thread */
+        for (int i = 0; i < nth; i++) pthread_join(th[i], NULL);
+
+        pthread_mutex_lock(&g_cat_lock);
+        save_catalog_locked();
+        int total = g_ngames;
+        g_crawling = 0;
+        pthread_mutex_unlock(&g_cat_lock);
+        int failed = g_crawl_failed;
+        slog("crawl done: %d games (%d failed pages)", total, failed);
+        if (total > 0 && failed == 0) crawl_marker_write();
+        else if (total > 0) unlink(CRAWL_MARKER);
+        if (total == 0) {
+            /* Network may not be up yet at boot, or every source was blocked
+               for a moment: keep retrying instead of leaving an empty store. */
+            slog("catalogue is empty; retrying in 8s");
+            sleep(8);
+            continue;
+        }
+        return NULL;
     }
-
-    /* 2. while romslab is being fetched, probe and queue the other sources
-       (their genre maps are loaded first). */
-    probe_wp_totals_url(DLARCHIVE "/wp-json/wp/v2/roms?per_page=1&_fields=id", &wt);
-    int dl_total = (int)wt.total;
-    int dl_pages = dl_total > 0 ? (dl_total + 99) / 100 : 0;
-    g_src_kind_pages[1] = dl_pages;
-    const char* web_base[3] = {SITE_NSWITCHROMS, SITE_ROMSNS, SITE_ROMSSWITCH};
-    int web_total[3] = {0, 0, 0};
-    int web_pages[3] = {0, 0, 0};
-    for (int i = 0; i < 3; i++) {
-        char u[300];
-        snprintf(u, sizeof u, "%s/wp-json/wp/v2/posts?per_page=1&_fields=id", web_base[i]);
-        probe_wp_totals_url(u, &wt);
-        web_total[i] = (int)wt.total;
-        web_pages[i] = web_total[i] > 0 ? (web_total[i] + 99) / 100 : 0;
-    }
-    g_crawl_total = rs_total + dl_total + web_total[0] + web_total[1] + web_total[2];
-    int dl_n = quick ? (dl_pages < 2 ? dl_pages : 2) : dl_pages;
-    if (dl_n > 0) load_romsns_slugcats(); /* genre join map for dlarchive posts */
-    for (int page = 1; page <= dl_n; page++) crawl_queue_add(1, page);
-    for (int s = 0; s < 3; s++) {
-        g_src_kind_pages[2 + s] = web_pages[s];
-        int wn = quick ? (web_pages[s] > 0 ? 1 : 0) : web_pages[s];
-        if (wn > 0) catmap_load(web_base[s], &g_web_cm[s]);
-        for (int page = 1; page <= wn; page++) crawl_queue_add(2 + s, page);
-    }
-    pthread_mutex_lock(&g_cjob_lock);
-    g_crawl_pages = g_ncjobs > 0 ? g_ncjobs : 1;
-    g_crawl_enqueue_done = 1;
-    pthread_mutex_unlock(&g_cjob_lock);
-
-    if (nth == 0) crawl_worker(NULL); /* fallback: do it on this thread */
-    for (int i = 0; i < nth; i++) pthread_join(th[i], NULL);
-
-    pthread_mutex_lock(&g_cat_lock);
-    save_catalog_locked();
-    g_crawling = 0;
-    pthread_mutex_unlock(&g_cat_lock);
-    slog("crawl done: %d games", g_ngames);
-    return NULL;
 }
 
 /* ------------------------------------------------------------------ installed library */
@@ -1556,6 +1712,97 @@ static void html_unescape(const char* in, char* out, size_t cap) {
     out[n] = 0;
 }
 
+/* Normalise a URL scraped from a post page. romslab editors occasionally leave
+   whitespace/newlines inside href="..." (e.g. "...Game.rar\n"), and libcurl
+   then refuses it with CURLE_URL_MALFORMAT ("URL using bad/illegal format or
+   missing URL"). Trim surrounding whitespace, drop control bytes and
+   percent-encode anything else libcurl rejects (spaces, quotes, angles,
+   backslash, non-ASCII). Existing %XX escapes are kept as-is. */
+static void clean_url(const char* in, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!in) return;
+    const unsigned char* p = (const unsigned char*)in;
+    while (*p && *p <= 0x20) p++;
+    const unsigned char* e = p + strlen((const char*)p);
+    while (e > p && (e[-1] <= 0x20 || e[-1] == 0x7f)) e--;
+    static const char hex[] = "0123456789ABCDEF";
+    size_t n = 0;
+    for (; p < e; p++) {
+        unsigned char c = *p;
+        int bad = (c <= 0x20 || c == 0x7f || c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' ||
+                   c == '`' || c == '{' || c == '}' || c == '|' || c >= 0x80);
+        if (bad) {
+            if (n + 4 >= cap) break;
+            out[n++] = '%';
+            out[n++] = hex[c >> 4];
+            out[n++] = hex[c & 15];
+        } else {
+            if (n + 2 >= cap) break;
+            out[n++] = (char)c;
+        }
+    }
+    out[n] = 0;
+}
+
+static int url_is_http(const char* u) {
+    return u && (!strncasecmp(u, "http://", 7) || !strncasecmp(u, "https://", 8));
+}
+
+static const char* tag_end_quoted(const char* t) {
+    char q = 0;
+    for (const char* p = t; *p; p++) {
+        if (q) {
+            if (*p == q) q = 0;
+        } else if (*p == '"' || *p == '\'') {
+            q = *p;
+        } else if (*p == '>') {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+/* Read one attribute value from an anchor tag, honouring quoted values. */
+static int tag_attr(const char* t, const char* end, const char* name, char* out, size_t cap) {
+    out[0] = 0;
+    size_t nl = strlen(name);
+    const char* p = t + 2;
+    while (p < end) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '/')) p++;
+        if (p >= end) break;
+        const char* ns = p;
+        while (p < end && *p != '=' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != '>') p++;
+        size_t nlen = (size_t)(p - ns);
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+        if (p < end && *p == '=') {
+            p++;
+            while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+            const char* vs;
+            const char* ve;
+            if (p < end && (*p == '"' || *p == '\'')) {
+                char q = *p++;
+                vs = p;
+                while (p < end && *p != q) p++;
+                ve = p;
+                if (p < end) p++;
+            } else {
+                vs = p;
+                while (p < end && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != '>') p++;
+                ve = p;
+            }
+            if (nlen == nl && !strncasecmp(ns, name, nl)) {
+                size_t vn = (size_t)(ve - vs);
+                if (vn >= cap) vn = cap - 1;
+                memcpy(out, vs, vn);
+                out[vn] = 0;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static const char* host_classify(const char* url, char* host, size_t hostcap) {
     char low[1200];
     snprintf(low, sizeof low, "%.1100s", url);
@@ -1572,6 +1819,7 @@ static const char* host_classify(const char* url, char* host, size_t hostcap) {
     if (colon) *colon = 0;
     if (strstr(low, "datanodes.to")) return "datanodes";
     if (strstr(low, "filekeeper.net")) return "filekeeper";
+    if (strstr(low, "fetchio.cc") || strstr(low, "dlproxy.uk")) return "direct";
     if (strstr(low, "dlarchive.my.id")) return "dlarchive";
     if (strstr(low, "berkasdrive.com")) return "direct";
     if (strstr(low, "vikingfile.") || strstr(low, "vik1ngf1le.") || strstr(low, "vik1ngfile.")) return "vikingfile";
@@ -1626,27 +1874,21 @@ static int host_console_ok(const char* hc) {
 
 static cJSON* parse_post_options(const char* html) {
     cJSON* arr = cJSON_CreateArray();
-    char (*seen)[1200] = calloc(24, 1200);
+    char (*seen)[2400] = calloc(24, 2400);
+    if (!seen) return arr;
     int nseen = 0;
     const char* p = html;
-    while ((p = strstr(p, "<a ")) != NULL && nseen < 24) {
-        const char* end = strchr(p, '>');
+    while ((p = strstr(p, "<a")) != NULL && nseen < 24) {
+        if (p[2] != ' ' && p[2] != '\t' && p[2] != '\n' && p[2] != '\r' && p[2] != '>') { p += 2; continue; }
+        const char* end = tag_end_quoted(p);
         if (!end) break;
-        const char* href = strstr(p, "href=");
-        if (!href || href > end) { p = end; continue; }
-        href += 5;
-        char quote = *href;
-        if (quote != '"' && quote != '\'') { p = end; continue; }
-        href++;
-        const char* he = strchr(href, quote);
-        if (!he || he > end + 4000) { p = end; continue; }
-        char rawurl[1100];
-        size_t ul = (size_t)(he - href);
-        if (ul >= sizeof rawurl || ul < 12) { p = end; continue; }
-        memcpy(rawurl, href, ul);
-        rawurl[ul] = 0;
-        char url[1100];
-        html_unescape(rawurl, url, sizeof url);
+        if (end - p > 6000) { p += 2; continue; }
+        char rawurl[1200];
+        if (!tag_attr(p, end, "href", rawurl, sizeof rawurl)) { p = end + 1; continue; }
+        char unesc[1200];
+        html_unescape(rawurl, unesc, sizeof unesc);
+        char url[2400];
+        clean_url(unesc, url, sizeof url);
         const char* label_s = end + 1;
         const char* label_e = strstr(label_s, "</a>");
         if (!label_e) label_e = label_s;
@@ -1682,7 +1924,7 @@ static cJSON* parse_post_options(const char* html) {
         char host[160];
         const char* hc = host_classify(url, host, sizeof host);
         p = end + 1;
-        if (!hc || !host_console_ok(hc)) continue;
+        if (strlen(url) < 12 || !url_is_http(url) || !hc || !host_console_ok(hc)) continue;
         int dup = 0;
         for (int i = 0; i < nseen; i++)
             if (!strcmp(seen[i], url)) { dup = 1; break; }
@@ -1842,9 +2084,11 @@ static void text_of_range(const char* s, size_t n, char* out, size_t cap) {
         out[--l] = 0;
 }
 
-/* Read the cached detail JSON if it was produced by the current (filtered)
-   parser; older caches that still list unusable hosts are ignored. */
-static char* read_detail_cache(const char* cache_path) {
+/* Read the cached detail JSON. Version 4 was produced by the same filtered
+   parser as version 5 (only the fetchio/dlproxy host classification differs,
+   and no signed gateway URL is ever stored in the cache), so both are accepted
+   and upgrading does not invalidate 4000+ cached pages. */
+static char* read_detail_cache_ver(const char* cache_path, int any_version) {
     struct stat st;
     if (stat(cache_path, &st) != 0 || st.st_size <= 20 || st.st_size > 4 * 1024 * 1024) return NULL;
     FILE* f = fopen(cache_path, "rb");
@@ -1854,11 +2098,15 @@ static char* read_detail_cache(const char* cache_path) {
     size_t clen = fread(cached, 1, (size_t)st.st_size, f);
     fclose(f);
     cached[clen] = 0;
-    if (!strstr(cached, "\"cacheV\":" DETAIL_CACHE_V)) {
+    if (!any_version && !strstr(cached, "\"cacheV\":" DETAIL_CACHE_V) && !strstr(cached, "\"cacheV\":4")) {
         free(cached);
         return NULL;
     }
     return cached;
+}
+
+static char* read_detail_cache(const char* cache_path) {
+    return read_detail_cache_ver(cache_path, 0);
 }
 
 static void write_detail_cache(const char* cache_path, const char* out) {
@@ -1930,10 +2178,14 @@ static char* build_game_detail_ex(int gid, int refresh, int* status_out, vcurl_t
         char* html = NULL;
         size_t hlen = 0;
         long hstatus = 0;
-        if (vcurl_get(vc, post_url, &html, &hlen, &hstatus, 30) != 0 || hstatus != 200 || !html) {
+        if (vcurl_get(vc, post_url, &html, &hlen, &hstatus, 18) != 0 || hstatus != 200 || !html) {
             slog("detail: post fetch failed for %d (%ld)", gid, hstatus);
             free(html);
-            *status_out = 502;
+            if (!refresh) {
+                char* stale = read_detail_cache_ver(cache_path, 1);
+                if (stale) { *status_out = 200; return stale; }
+            }
+            *status_out = (hstatus == 404 || hstatus == 410) ? (int)hstatus : 502;
             return NULL;
         }
         opts = parse_post_options(html);
@@ -1947,10 +2199,14 @@ static char* build_game_detail_ex(int gid, int refresh, int* status_out, vcurl_t
         char* body = NULL;
         size_t blen = 0;
         long bst = 0;
-        if (vcurl_get(vc, api_url, &body, &blen, &bst, 30) != 0 || bst != 200 || !body) {
+        if (vcurl_get(vc, api_url, &body, &blen, &bst, 18) != 0 || bst != 200 || !body) {
             slog("detail: %s api fetch failed for %d (%ld)", src_label(src), gid, bst);
             free(body);
-            *status_out = 502;
+            if (!refresh) {
+                char* stale = read_detail_cache_ver(cache_path, 1);
+                if (stale) { *status_out = 200; return stale; }
+            }
+            *status_out = (bst == 404 || bst == 410) ? (int)bst : 502;
             return NULL;
         }
         cJSON* pj = cJSON_ParseWithLength(body, blen);
@@ -1972,12 +2228,14 @@ static char* build_game_detail_json(int wp_id, int refresh, int* status_out) {
     return build_game_detail_ex(wp_id, refresh, status_out, NULL);
 }
 
-/* Fetch a game's page, parse the options and refresh its cache. Returns 0 on
-   success and stores the number of console-resolvable options. */
-static int refresh_detail_cache(int wp_id, int* nopts_out, vcurl_t* vc) {
+/* Fetch a game's page, parse the options and refresh its cache.
+   Returns 0 on success, -2 when the post no longer exists (404/410: exclude),
+   and -1 on a transient/network failure (retry later). */
+static int refresh_detail_cache_ex(int wp_id, int* nopts_out, vcurl_t* vc, int* status_out) {
     int status = 0;
     char* json = build_game_detail_ex(wp_id, 1, &status, vc);
-    if (!json) return -1;
+    if (status_out) *status_out = status;
+    if (!json) return (status == 404 || status == 410) ? -2 : -1;
     int n = 0;
     cJSON* root = cJSON_Parse(json);
     if (root) {
@@ -1988,6 +2246,10 @@ static int refresh_detail_cache(int wp_id, int* nopts_out, vcurl_t* vc) {
     free(json);
     if (nopts_out) *nopts_out = n;
     return status == 200 ? 0 : -1;
+}
+
+static int refresh_detail_cache(int wp_id, int* nopts_out, vcurl_t* vc) {
+    return refresh_detail_cache_ex(wp_id, nopts_out, vc, NULL);
 }
 
 /* ------------------------------------------------------------------ console link verifier
@@ -2005,14 +2267,39 @@ static int g_verify_steps = 0;
    become ~26 requests. */
 static const int g_batch_srcs[4] = {SRC_DLARCHIVE, SRC_NSWITCHROMS, SRC_ROMSNS, SRC_ROMSSWITCH};
 
+/* Per-source health: a source that fails keeps retrying with backoff but never
+   blocks the verifier from working on the other sources (or romslab). */
+static volatile long long g_src_next_try[5] = {0};
+static int g_src_fails[5] = {0};
+static volatile int g_verify_rr = 0;
+
+static void verify_batch_release(int* gids, int n) {
+    pthread_mutex_lock(&g_cat_lock);
+    for (int i = 0; i < n; i++) {
+        game_t* g = find_game_locked(gids[i]);
+        if (g && g->check == 3) g->check = 0;
+    }
+    pthread_mutex_unlock(&g_cat_lock);
+}
+
+static void verify_src_backoff(int src) {
+    int f = __atomic_add_fetch(&g_src_fails[src], 1, __ATOMIC_RELAXED);
+    if (f > 6) f = 6;
+    long long wait = 2000LL << (f - 1 > 4 ? 4 : f - 1); /* 2s .. 32s */
+    __atomic_store_n(&g_src_next_try[src], now_ms() + wait, __ATOMIC_RELAXED);
+}
+
 /* Returns 1 when a batch was processed, -1 on a request failure, 0 when no
-   batchable source has pending games. */
+   batchable source has pending games (or all are cooling down). */
 static int verify_batch_step(vcurl_t* vc) {
     int src = -1, n = 0;
     int ids[100], gids[100];
+    long long now = now_ms();
+    int start = __sync_fetch_and_add(&g_verify_rr, 1) & 3;
     pthread_mutex_lock(&g_cat_lock);
-    for (int si = 0; si < 4 && src < 0; si++) {
-        int s = g_batch_srcs[si];
+    for (int k = 0; k < 4 && src < 0; k++) {
+        int s = g_batch_srcs[(start + k) & 3];
+        if (__atomic_load_n(&g_src_next_try[s], __ATOMIC_RELAXED) > now) continue;
         n = 0;
         for (int i = 0; i < g_ngames && n < 100; i++) {
             if (g_games[i].check != 0) continue;
@@ -2040,69 +2327,74 @@ static int verify_batch_step(vcurl_t* vc) {
     int rc = vcurl_get(vc, url, &body, &blen, &st, 45);
     if (rc != 0 || st != 200 || !body) {
         free(body);
-        slog("verify batch %s failed (rc=%d HTTP %ld), will retry", src_label(src), rc, st);
-        pthread_mutex_lock(&g_cat_lock);
-        for (int i = 0; i < n; i++) {
-            game_t* g = find_game_locked(gids[i]);
-            if (g && g->check == 3) g->check = 0;
-        }
-        pthread_mutex_unlock(&g_cat_lock);
+        verify_batch_release(gids, n);
+        verify_src_backoff(src);
+        slog("verify batch %s failed (rc=%d HTTP %ld), backing off", src_label(src), rc, st);
         return -1;
     }
 
     cJSON* arr = cJSON_ParseWithLength(body, blen);
     free(body);
+    if (!arr || !cJSON_IsArray(arr)) {
+        cJSON_Delete(arr);
+        verify_batch_release(gids, n);
+        verify_src_backoff(src);
+        slog("verify batch %s returned bad JSON, backing off", src_label(src));
+        return -1;
+    }
     int done = 0;
-    if (arr && cJSON_IsArray(arr)) {
-        cJSON* it = NULL;
-        cJSON_ArrayForEach(it, arr) {
-            int pid = ji(it, "id", 0);
-            if (pid <= 0) continue;
-            int gid = gid_make(src, pid);
-            int in_batch = 0;
-            for (int i = 0; i < n; i++)
-                if (gids[i] == gid) { in_batch = 1; break; }
-            if (!in_batch) continue;
+    cJSON* it = NULL;
+    cJSON_ArrayForEach(it, arr) {
+        int pid = ji(it, "id", 0);
+        if (pid <= 0) continue;
+        int gid = gid_make(src, pid);
+        int in_batch = 0;
+        for (int i = 0; i < n; i++)
+            if (gids[i] == gid) { in_batch = 1; break; }
+        if (!in_batch) continue;
 
-            const char* content = js(cJSON_GetObjectItemCaseSensitive(it, "content"), "rendered");
-            cJSON* opts = (src == SRC_DLARCHIVE) ? parse_dlarchive_options(content) : parse_post_options(content);
-            int nopts = opts ? cJSON_GetArraySize(opts) : 0;
+        const char* content = js(cJSON_GetObjectItemCaseSensitive(it, "content"), "rendered");
+        cJSON* opts = (src == SRC_DLARCHIVE) ? parse_dlarchive_options(content) : parse_post_options(content);
+        int nopts = opts ? cJSON_GetArraySize(opts) : 0;
 
-            char title[230] = {0}, slug[170] = {0}, date[16] = {0}, fmt[24] = {0}, cover[320] = {0};
-            int media = 0;
-            pthread_mutex_lock(&g_cat_lock);
-            game_t* g = find_game_locked(gid);
-            if (g) {
-                snprintf(title, sizeof title, "%s", g->title);
-                snprintf(slug, sizeof slug, "%s", g->slug);
-                snprintf(date, sizeof date, "%s", g->date);
-                snprintf(fmt, sizeof fmt, "%s", g->formats);
-                snprintf(cover, sizeof cover, "%s", g->cover);
-                media = g->media_id;
-            }
-            pthread_mutex_unlock(&g_cat_lock);
-
-            char* out = compose_detail_json(gid, media, title, slug, date, fmt, cover, opts);
-            write_detail_cache_gid(gid, out);
-            free(out);
-
-            pthread_mutex_lock(&g_cat_lock);
-            g = find_game_locked(gid);
-            if (g) g->check = nopts > 0 ? 1 : 2;
-            g_verify_steps++;
-            if (g_verify_steps % 20 == 0) save_catalog_locked();
-            pthread_mutex_unlock(&g_cat_lock);
-            done++;
+        char title[230] = {0}, slug[170] = {0}, date[16] = {0}, fmt[24] = {0}, cover[320] = {0};
+        int media = 0;
+        pthread_mutex_lock(&g_cat_lock);
+        game_t* g = find_game_locked(gid);
+        if (g) {
+            snprintf(title, sizeof title, "%s", g->title);
+            snprintf(slug, sizeof slug, "%s", g->slug);
+            snprintf(date, sizeof date, "%s", g->date);
+            snprintf(fmt, sizeof fmt, "%s", g->formats);
+            snprintf(cover, sizeof cover, "%s", g->cover);
+            media = g->media_id;
         }
+        pthread_mutex_unlock(&g_cat_lock);
+
+        char* out = compose_detail_json(gid, media, title, slug, date, fmt, cover, opts);
+        write_detail_cache_gid(gid, out);
+        free(out);
+
+        pthread_mutex_lock(&g_cat_lock);
+        g = find_game_locked(gid);
+        if (g) g->check = nopts > 0 ? 1 : 2;
+        g_verify_steps++;
+        if (g_verify_steps % 100 == 0) save_catalog_locked();
+        pthread_mutex_unlock(&g_cat_lock);
+        done++;
     }
     cJSON_Delete(arr);
+    __atomic_store_n(&g_src_fails[src], 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_src_next_try[src], 0, __ATOMIC_RELAXED);
 
     if (done < n) {
-        /* IDs the API did not return stay pending for a later attempt */
+        /* A valid API response that omits these ids means the posts no longer
+           exist in this source. Exclude them instead of re-requesting the same
+           missing batch forever (that used to stall the verifier). */
         pthread_mutex_lock(&g_cat_lock);
         for (int i = 0; i < n; i++) {
             game_t* g = find_game_locked(gids[i]);
-            if (g && g->check == 3) g->check = 0;
+            if (g && g->check == 3) g->check = 2;
         }
         pthread_mutex_unlock(&g_cat_lock);
     }
@@ -2116,35 +2408,43 @@ static void* verify_thread_fn(void* arg) {
         if (g_verify_stop) break;
         int brc = verify_batch_step(vc);
         if (brc > 0) continue;
-        if (brc < 0) { usleep(700000); continue; }
+        if (brc < 0) usleep(150000);
         int wp_id = 0;
         pthread_mutex_lock(&g_cat_lock);
-        int best = -1;
-        for (int i = 0; i < g_ngames; i++) {
-            if (g_games[i].check != 0) continue;
-            if (best < 0 || (g_games[i].date[0] && strcmp(g_games[i].date, g_games[best].date) > 0)) best = i;
+        int pick = -1;
+        /* pick a pending game */
+        /* Prefer romslab (which cannot be batch-verified) but fall back to any
+           pending game so a stalled batch source never idles the workers. */
+        for (int pass = 0; pass < 2 && pick < 0; pass++) {
+            for (int i = 0; i < g_ngames; i++) {
+                if (g_games[i].check != 0) continue;
+                int is_rom = gid_src(g_games[i].wp_id) == SRC_ROMSLAB;
+                if (pass == 0 && !is_rom) continue;
+                if (pick < 0 || (g_games[i].date[0] && strcmp(g_games[i].date, g_games[pick].date) > 0)) pick = i;
+            }
         }
-        if (best >= 0) {
-            g_games[best].check = 3; /* in progress */
-            wp_id = g_games[best].wp_id;
+        if (pick >= 0) {
+            g_games[pick].check = 3; /* in progress */
+            wp_id = g_games[pick].wp_id;
         }
         pthread_mutex_unlock(&g_cat_lock);
         if (!wp_id) {
             usleep(400000);
             continue;
         }
-        int nopts = 0;
-        int rc = refresh_detail_cache(wp_id, &nopts, vc);
+        int nopts = 0, status = 0;
+        int rc = refresh_detail_cache_ex(wp_id, &nopts, vc, &status);
         pthread_mutex_lock(&g_cat_lock);
         game_t* g = find_game_locked(wp_id);
         if (g) {
             if (rc == 0) g->check = nopts > 0 ? 1 : 2;
-            else g->check = 0; /* network error: retry later */
+            else if (rc == -2 || status == 404 || status == 410) g->check = 2; /* gone: exclude */
+            else g->check = 0; /* transient/network error: retry later */
         }
         g_verify_steps++;
-        if (g_verify_steps % 20 == 0) save_catalog_locked();
+        if (g_verify_steps % 100 == 0) save_catalog_locked();
         pthread_mutex_unlock(&g_cat_lock);
-        if (rc != 0) usleep(700000);
+        if (rc != 0) usleep(400000);
         else usleep(15000);
     }
     vcurl_free(vc);
@@ -2161,7 +2461,7 @@ typedef struct {
     int id;
     int wp_id;
     char title[200];
-    char option_url[1200];
+    char option_url[2400];
     char host[40];
     char kind[12];
     char browser_url[1200];
@@ -2239,11 +2539,28 @@ static void job_fail(job_t* j, const char* err) {
     slog("job %d: failed: %s", j->id, err ? err : "");
 }
 
-/* Cancel callback for console-side link resolution curl transfers. */
+/* Cancel + watchdog callback for console-side link resolution transfers. */
+typedef struct {
+    volatile int* cancel;
+    long long start;
+    int limit_s;
+} resolver_ctl_t;
+
 static int resolver_cancel_cb(void* ud, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
     (void)a; (void)b; (void)c; (void)d;
-    volatile int* cancel = (volatile int*)ud;
-    return (cancel && *cancel) ? 1 : 0;
+    resolver_ctl_t* r = (resolver_ctl_t*)ud;
+    if (r->cancel && *r->cancel) return 1;
+    if (r->limit_s > 0 && now_ms() - r->start >= (long long)r->limit_s * 1000) return 1;
+    return 0;
+}
+
+static void resolver_ctl_apply(CURL* c, resolver_ctl_t* r, volatile int* cancel, int limit_s) {
+    r->cancel = cancel;
+    r->start = now_ms();
+    r->limit_s = limit_s;
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, resolver_cancel_cb);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, r);
 }
 
 /* ---- FileKeeper automatic resolution (console-only, no browser) ----
@@ -2320,6 +2637,12 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
                               char* err, size_t errcap) {
     out_url[0] = 0;
     int ret = -1;
+    /* Cached detail JSON written by older builds can still carry the stray
+       whitespace/newline from romslab's href - clean it again defensively. */
+    char safe_url[2400];
+    clean_url(share_url, safe_url, sizeof safe_url);
+    if (!url_is_http(safe_url)) { snprintf(err, errcap, "bad FileKeeper link"); return -1; }
+    share_url = safe_url;
     CURL* c = curl_new();
     if (!c) { snprintf(err, errcap, "curl init failed"); return -1; }
     struct curl_slist* hdr = NULL;
@@ -2351,17 +2674,15 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
     curl_easy_setopt(c, CURLOPT_URL, share_url);
-    if (cancel) {
-        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, resolver_cancel_cb);
-        curl_easy_setopt(c, CURLOPT_XFERINFODATA, (void*)cancel);
-    }
+    resolver_ctl_t rctl;
+    resolver_ctl_apply(c, &rctl, cancel, 60);
     CURLcode rc = curl_easy_perform(c);
     long status = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
     curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &eff);
     if (eff && *eff) snprintf(effective, sizeof effective, "%s", eff);
     if (rc == CURLE_ABORTED_BY_CALLBACK && cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
+    if (rc == CURLE_ABORTED_BY_CALLBACK) { snprintf(err, errcap, "filekeeper page timed out"); goto done; }
     if (rc != CURLE_OK) { snprintf(err, errcap, "filekeeper page: %s", curl_easy_strerror(rc)); goto done; }
     if (status != 200 || !strstr(m.data, "download-countdown")) {
         snprintf(err, errcap, "filekeeper page unexpected (HTTP %ld)", status);
@@ -2387,6 +2708,11 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
     fk_extract_attr(tag, "method", method, sizeof method);
     fk_extract_attr(tag, "countdown", cdv, sizeof cdv);
     fk_extract_attr(tag, "has-captcha", capv, sizeof capv);
+    {
+        char tmp[1024];
+        html_unescape(referer, tmp, sizeof tmp);
+        snprintf(referer, sizeof referer, "%s", tmp);
+    }
     if (!strcasecmp(capv, "true")) { snprintf(err, errcap, "filekeeper wants a captcha for this link"); goto done; }
     if (!code[0]) { snprintf(err, errcap, "filekeeper page gave no file code"); goto done; }
 
@@ -2415,39 +2741,70 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
     bl += (size_t)snprintf(body + bl, 4096 - bl, "&method_free=%s", enc);
     bl += (size_t)snprintf(body + bl, 4096 - bl, "&down_direct=1");
 
-    curl_slist_free_all(hdr);
-    hdr = NULL;
-    hdr = curl_slist_append(hdr, "Content-Type: application/x-www-form-urlencoded");
-    hdr = curl_slist_append(hdr, "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-    hdr = curl_slist_append(hdr, "Origin: https://filekeeper.net");
-    {
-        char refh[1200];
-        snprintf(refh, sizeof refh, "Referer: %s", effective);
-        hdr = curl_slist_append(hdr, refh);
+    /* Some console firmwares get 401/403/429 on the form POST (Cloudflare
+       rejects the body), while the same parameters in a bodyless GET answer
+       with the same 302 to the signed gateway URL. Try GET first and keep the
+       POST as a fallback. */
+    int got = 0;
+    long last_status = 0;
+    for (int mode = 0; mode < 2 && !got; mode++) {
+        hc.location[0] = 0;
+        m.len = 0;
+        m.data[0] = 0;
+        curl_slist_free_all(hdr);
+        hdr = NULL;
+        hdr = curl_slist_append(hdr, "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+        hdr = curl_slist_append(hdr, "Origin: https://filekeeper.net");
+        {
+            char refh[1200];
+            snprintf(refh, sizeof refh, "Referer: %s", effective);
+            hdr = curl_slist_append(hdr, refh);
+        }
+        if (mode == 0) {
+            char eg[512], er[512], ef[3600], em[512], refbuf[1024];
+            url_encode(code, eg, sizeof eg);
+            url_encode(randv, er, sizeof er);
+            snprintf(refbuf, sizeof refbuf, "%s", referer[0] ? referer : share_url);
+            url_encode(refbuf, ef, sizeof ef);
+            url_encode(method, em, sizeof em);
+            char qurl[6000];
+            snprintf(qurl, sizeof qurl, "%s%cop=download2&id=%s&rand=%s&referer=%s&method_free=%s&down_direct=1",
+                     effective, strchr(effective, '?') ? '&' : '?', eg, er, ef, em);
+            curl_easy_setopt(c, CURLOPT_HTTPGET, 1L);
+            curl_easy_setopt(c, CURLOPT_URL, qurl);
+        } else {
+            hdr = curl_slist_append(hdr, "Content-Type: application/x-www-form-urlencoded");
+            curl_easy_setopt(c, CURLOPT_POST, 1L);
+            curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
+            curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)bl);
+            curl_easy_setopt(c, CURLOPT_URL, effective);
+        }
+        curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+        curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
+        curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, fk_header_cb);
+        curl_easy_setopt(c, CURLOPT_HEADERDATA, &hc);
+        resolver_ctl_apply(c, &rctl, cancel, 45);
+        rc = curl_easy_perform(c);
+        last_status = 0;
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &last_status);
+        if (rc == CURLE_ABORTED_BY_CALLBACK && cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
+        if (rc == CURLE_ABORTED_BY_CALLBACK) { snprintf(err, errcap, "filekeeper step timed out"); goto done; }
+        if (rc == CURLE_OK) {
+            if ((last_status == 301 || last_status == 302 || last_status == 303 || last_status == 307) && hc.location[0] &&
+                (!strncasecmp(hc.location, "http://", 7) || !strncasecmp(hc.location, "https://", 8))) {
+                snprintf(out_url, outcap, "%s", hc.location);
+                got = 1;
+            } else if (last_status == 200 && fk_find_url_in_body(m.data, out_url, outcap)) {
+                got = 1;
+            }
+        }
+        if (!got) slog("filekeeper %s step: rc=%d (%s) HTTP %ld", mode == 0 ? "GET" : "POST", (int)rc,
+                       curl_easy_strerror(rc), last_status);
     }
-    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
-    curl_easy_setopt(c, CURLOPT_URL, effective);
-    curl_easy_setopt(c, CURLOPT_POST, 1L);
-    curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
-    curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)bl);
-    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
-    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, fk_header_cb);
-    curl_easy_setopt(c, CURLOPT_HEADERDATA, &hc);
-    m.len = 0;
-    m.data[0] = 0;
-    rc = curl_easy_perform(c);
-    status = 0;
-    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
-    if (rc == CURLE_ABORTED_BY_CALLBACK && cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
-    if (rc != CURLE_OK) { snprintf(err, errcap, "filekeeper download step: %s", curl_easy_strerror(rc)); goto done; }
-    if ((status == 301 || status == 302 || status == 303 || status == 307) && hc.location[0] &&
-        (!strncasecmp(hc.location, "http://", 7) || !strncasecmp(hc.location, "https://", 8))) {
-        snprintf(out_url, outcap, "%s", hc.location);
-        ret = 0;
-    } else if (status == 200 && fk_find_url_in_body(m.data, out_url, outcap)) {
-        ret = 0;
+    if (!got) {
+        snprintf(err, errcap, "filekeeper refused the download (HTTP %ld)", last_status);
     } else {
-        snprintf(err, errcap, "filekeeper refused the download (HTTP %ld)", status);
+        ret = 0;
     }
 
 done:
@@ -2464,6 +2821,9 @@ static int resolve_pixeldrain(const char* share_url, volatile int* cancel, char*
                               char* err, size_t errcap) {
     (void)cancel;
     out_url[0] = 0;
+    char safe_url[2400];
+    clean_url(share_url, safe_url, sizeof safe_url);
+    share_url = safe_url;
     const char* p = strcasestr(share_url, "pixeldrain.com");
     if (!p) {
         snprintf(err, errcap, "bad pixeldrain link");
@@ -2496,6 +2856,9 @@ static int resolve_dlarchive(const char* share_url, volatile int* cancel, char* 
                              char* err, size_t errcap) {
     (void)cancel;
     out_url[0] = 0;
+    char safe_url[2400];
+    clean_url(share_url, safe_url, sizeof safe_url);
+    share_url = safe_url;
     const char* p = strstr(share_url, "id=");
     if (!p) {
         snprintf(err, errcap, "bad dlarchive link");
@@ -2629,14 +2992,17 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
                             char* out_name, size_t out_cap, char* err, size_t errcap) {
     char part[600];
     snprintf(part, sizeof part, DL_DIR "/job%d.part", j->id);
+    char http_url[2048] = {0};
+    int use_http = 0;
     int attempt = 0;
-    while (attempt < 4) {
+    while (attempt < 6) {
         if (j->cancel) { snprintf(err, errcap, "cancelled"); return -1; }
         if (j->paused) {
             job_wait_if_paused(j);
             if (j->cancel) { snprintf(err, errcap, "cancelled"); return -1; }
             continue;
         }
+        const char* try_url = use_http && http_url[0] ? http_url : url;
         struct stat st;
         long long have = (stat(part, &st) == 0) ? (long long)st.st_size : 0;
         if (known_total > 0 && have == known_total) break;
@@ -2655,7 +3021,7 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
         if (!c) { close(fd); snprintf(err, errcap, "curl init failed"); return -1; }
         curl_common(c, 0);
         curl_easy_setopt(c, CURLOPT_TIMEOUT, 0L);
-        curl_easy_setopt(c, CURLOPT_URL, url);
+        curl_easy_setopt(c, CURLOPT_URL, try_url);
         curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, dl_header);
         curl_easy_setopt(c, CURLOPT_HEADERDATA, &d);
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, dl_write);
@@ -2680,7 +3046,7 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
             snprintf(rng, sizeof rng, "%lld-", have);
             curl_easy_setopt(c, CURLOPT_RANGE, rng);
         }
-        cookies_apply_browser(c, url);
+        cookies_apply_browser(c, try_url);
         CURLcode rc = curl_easy_perform(c);
         long status = d.status;
         curl_slist_free_all(headers);
@@ -2726,7 +3092,7 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
                     }
                 }
             }
-            if (!name[0]) url_basename(url, name, sizeof name);
+            if (!name[0]) url_basename(try_url, name, sizeof name);
             if (!name[0]) snprintf(name, sizeof name, "%s", fallback_name && fallback_name[0] ? fallback_name : "download.rar");
             char safe[260];
             safe_filename(name, safe, sizeof safe);
@@ -2740,12 +3106,24 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
             return 0;
         }
         /* transient error: retry with resume */
-        slog("job %d: download attempt %d failed rc=%d (%s) status=%ld err=%s", j->id, attempt + 1, (int)rc,
-             curl_easy_strerror(rc), status, curl_err[0] ? curl_err : "-");
+        slog("job %d: download attempt %d failed rc=%d (%s) status=%ld err=%s url=%.120s", j->id, attempt + 1,
+             (int)rc, curl_easy_strerror(rc), status, curl_err[0] ? curl_err : "-", try_url);
         snprintf(err, errcap, "download failed: %s (HTTP %ld)%s%s", curl_easy_strerror(rc), status,
                  curl_err[0] ? " - " : "", curl_err[0] ? curl_err : "");
+        /* "wrong version number" means the peer answered plain HTTP on the
+           HTTPS port (FileKeeper's fetchio.cc/dlproxy.uk gateways do this on
+           some console networks). Retry the same signed URL over http://. */
+        if (!use_http && !strncasecmp(url, "https://", 8) &&
+            (contains_ci(curl_err, "wrong version number") || contains_ci(curl_err, "wrong version") ||
+             contains_ci(curl_err, "wrong_version_number") || contains_ci(curl_err, "SSL3_GET_RECORD"))) {
+            snprintf(http_url, sizeof http_url, "http://%.2040s", url + 8);
+            use_http = 1;
+            slog("job %d: TLS handshake to %s answered plain HTTP; retrying over http", j->id, url);
+            usleep(200000);
+            continue;
+        }
         attempt++;
-        if (attempt < 4) usleep(1000000u * (unsigned)attempt);
+        if (attempt < 6) usleep(1000000u * (unsigned)(attempt > 4 ? 4 : attempt));
     }
     long long size = 0;
     struct stat st;
@@ -2955,6 +3333,20 @@ static void* job_thread(void* arg) {
 
     char saved[260] = {0}, err[300] = {0};
     int rc = download_to_file(j, j->direct_url, j->expected_filename, j->total, saved, sizeof saved, err, sizeof err);
+    if (rc != 0 && !j->cancel && is_fk) {
+        /* The signed gateway token may have expired or the edge refused it:
+           resolve the FileKeeper share page once more and retry. */
+        char fresh[2048] = {0};
+        char rerr[300] = {0};
+        if (resolve_filekeeper(j->option_url, &j->cancel, fresh, sizeof fresh, rerr, sizeof rerr) == 0 && fresh[0]) {
+            pthread_mutex_lock(&g_jobs_lock);
+            snprintf(j->direct_url, sizeof j->direct_url, "%s", fresh);
+            pthread_mutex_unlock(&g_jobs_lock);
+            slog("job %d: re-resolved filekeeper link, retrying (was: %s)", job_id, err);
+            err[0] = 0;
+            rc = download_to_file(j, j->direct_url, j->expected_filename, j->total, saved, sizeof saved, err, sizeof err);
+        }
+    }
     if (rc != 0) {
         cleanup_download_files(job_id, NULL);
         if (j->cancel) job_fail(j, "cancelled");
@@ -3023,6 +3415,10 @@ static void* job_thread(void* arg) {
 static int create_job(int wp_id, const char* title, const char* url, const char* host, const char* kind,
                       const char* expected_filename, char* err, size_t errcap) {
     if (!url || !*url) { snprintf(err, errcap, "missing url"); return -1; }
+    char cleaned[2400];
+    clean_url(url, cleaned, sizeof cleaned);
+    if (!cleaned[0] || !url_is_http(cleaned)) { snprintf(err, errcap, "bad download url"); return -1; }
+    url = cleaned;
     pthread_mutex_lock(&g_jobs_lock);
     /* Multiple downloads can run side by side (each has its own thread/part
        file); the Downloads screen lets the user pause, resume or cancel any. */
