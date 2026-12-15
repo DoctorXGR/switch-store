@@ -355,6 +355,16 @@ bash native/build-service.sh    # service payload -> native/package/PPSA99420/sw
 bash native/build.sh            # SDL title      -> native/package/PPSA99420/eboot.bin
 ```
 
+`sce_sys/param.json` at the repo root is the committed copy of the package
+metadata (`titleId` `PPSA99420`). Both build scripts run
+`native/tools/sync_param.py`, which sets its `contentVersion` from
+`package.json` (`2.9.2` -> `02.009.002`, PS5 `NN.NNN.NNN` format) and writes
+the same file into `native/package/PPSA99420/sce_sys/param.json` for the
+release ZIP. The homebrew catalog and consoles compare `contentVersion` to
+detect updates, so bump the version in `package.json` (plus `APP_VERSION` in
+`src/main.c` and `SVC_VERSION` in `service/switchd.c`) for every release,
+commit `sce_sys/param.json` with the release, then tag it.
+
 ```powershell
 # from Windows: upload package/PPSA99420 (eboot.bin, switchd.elf, sce_module/libc.prx, sce_sys/*)
 # FTP 2121 — close Switch Store first; eboot.bin cannot be overwritten while running

@@ -28,6 +28,11 @@ P5="$ROOT/tools/ps5app"
 
 mkdir -p "$BUILD/obj" "$BUILD/host"
 
+# 0a. sync sce_sys/param.json contentVersion from package.json version
+#     (repo-root copy is the committed source the homebrew catalog reads;
+#     the package copy goes into the release ZIP)
+python3 "$ROOT/tools/sync_param.py"
+
 # 0. fonts (embedded Inter family, SIL Open Font License)
 FONTS_DIR="$ROOT/assets/fonts"
 if [ ! -f "$SRC/fonts.h" ] || [ "$FONTS_DIR/Inter-SemiBold.ttf" -nt "$SRC/fonts.h" ]; then

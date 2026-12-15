@@ -11,6 +11,9 @@ BUILD="$ROOT/build/svc"
 PKG="$ROOT/package/PPSA99420"
 mkdir -p "$BUILD" "$PKG"
 
+# keep sce_sys/param.json contentVersion in sync with package.json version
+python3 "$ROOT/tools/sync_param.py"
+
 CFLAGS="-std=c11 -O2 -Wall -Wextra -Wno-unused-function -Wno-unused-variable -Wno-format-truncation -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -I$SVC -I$SVC/vendor/cjson -I$SVC/vendor/sqlite -I$HB/include"
 
 CC="$SDK/bin/prospero-clang"
