@@ -4,17 +4,39 @@
 #include <stdint.h>
 #include <time.h>
 
+#ifndef SVC_PORT
 #define SVC_PORT 34279
+#endif
+#ifndef DATA_ROOT
 #define DATA_ROOT "/data/switchstore"
+#endif
+#ifndef CATALOG_FILE
 #define CATALOG_FILE DATA_ROOT "/catalog.tsv"
+#endif
+#ifndef COVERS_DIR
 #define COVERS_DIR DATA_ROOT "/covers"
+#endif
+#ifndef POSTS_DIR
 #define POSTS_DIR DATA_ROOT "/posts"
+#endif
+#ifndef DL_DIR
 #define DL_DIR DATA_ROOT "/downloads"
+#endif
+#ifndef LIB_FILE
 #define LIB_FILE DATA_ROOT "/library.tsv"
+#endif
+#ifndef LOG_FILE
 #define LOG_FILE DATA_ROOT "/service.log"
+#endif
+#ifndef EGL_ROOT
 #define EGL_ROOT "/data/eglantineps5"
+#endif
+#ifndef EGL_ROMS
 #define EGL_ROMS "/data/eglantineps5/roms"
+#endif
+#ifndef EGL_UPD
 #define EGL_UPD "/data/eglantineps5/updates"
+#endif
 
 void slog(const char* fmt, ...);
 void mkdir_p(const char* path);

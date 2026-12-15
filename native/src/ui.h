@@ -53,5 +53,7 @@ void  ui_img_free(void* tex);
 void  ui_img_draw(void* tex, int x, int y, int w, int h);
 /* draws the image filling x,y,w,h (centre-cropped, keeps aspect ratio) */
 void  ui_img_draw_cover(void* tex, int tw, int th, int x, int y, int w, int h);
+/* same, blended at alpha 0..255 (used for the ambient backdrop) */
+void  ui_img_draw_cover_alpha(void* tex, int tw, int th, int x, int y, int w, int h, int alpha);
 /* draws the image filling x,y,w,h anchored horizontally (0..1) */
 void  ui_img_draw_cover_anchor(void* tex, int tw, int th, int x, int y, int w, int h, float anchor_x);

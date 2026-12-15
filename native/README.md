@@ -17,28 +17,36 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
-## v2.4.0 changes
+## v2.5.0 changes
 
-- **1Fichier / nswvault source removed.** 1Fichier's free downloads enforce a
-  per-IP cooldown ("you must wait 46 minutes" and longer), which cannot be
-  resolved automatically on the console. Every nswvault game was dropped from
-  the catalogue (`catalog.tsv` is migrated to SS4; the 1,350 old entries are
-  purged) and only **romslab.com FileKeeper** games that work stay listed.
-- **Every download is unpacked.** Games go into `/data/eglantineps5/roms`,
-  updates/DLC into `/data/eglantineps5/updates`. A direct `.nsp` download is
-  moved as-is; an archive is unpacked and only its `.nsp`/`.xci`/`.nsz`/`.nup`
-  files are kept. The archive/`.part` is deleted right after the unpack
-  attempt, and stale archives/downloads are swept on service start.
-- **No firmware-specific kernel work.** The service no longer compiles or uses
-  the browser-memory capture path (no kstuff / kernel R/W calls); links are
-  resolved with plain HTTP. Metadata (`param.json`, FSELF header) requires no
-  minimum system software, and the clean-room `libc.prx` is the
-  ps5-homebrew-ui runtime (verified on firmware 6.02, 12.70 and 13.60).
-  Works on any jailbroken PS5 firmware where homebrew titles can be launched
-  from `/data/homebrew` and `elfldr` (port 9021) or another payload loader is
-  available. If your jailbreak has no elfldr, add
-  `/data/homebrew/PPSA99420/switchd.elf` to your loader's autoload list — the
-  app will find the service on 127.0.0.1:34279 either way.
+- **Four more sources, five in total.** Global game ids are
+  `src * 100000000 + postId` (romslab ids are unchanged; catalogue format is now
+  `SS5`). Added:
+  - **dlarchive.my.id** — WordPress `roms` post type (~2,100). Each post's
+    `Fast Drive` anchor (`drive.dlarchive.my.id/dl/?id=<id>`) is resolved on the
+    console through `uptobox.dlarchive.my.id/files_api.php?action=file-url` to a
+    direct `direct-stor.berkasdrive.com` URL (Range-capable, no challenge).
+    Genres are joined from romsns.com by slug.
+  - **nswitchroms.net**, **romsns.net**, **romsswitch.com** — WordPress posts
+    whose content carries direct `berkasdrive` `.nsp` links (nswitchroms also
+    has a few FileKeeper links). Genre names are mapped to the sidebar
+    categories.
+  - Detail options for these sources come from the WP REST API post content
+    (`/wp-json/wp/v2/roms|<id>` or `posts/<id>`), not from a page scrape.
+- **Fancier UI.** Slow drifting background orbs; ambient cover wash + meta
+  chips (date · format · source) on the game detail screen; breathing selection
+  halo; moving sheen on cover placeholders and live progress bars; a live
+  download progress pill in the top bar and free-space text; storage meter on
+  the Library screen; Downloads summary counts; a quick fade when switching
+  screens. Unsupported cover formats are remembered and not re-requested.
+- **Still true from v2.4.0:** 1Fichier / nswvault removed (per-IP cooldown);
+  every download unpacks (games → `/data/eglantineps5/roms`, updates/DLC →
+  `/data/eglantineps5/updates`), archives are deleted right after the unpack
+  attempt, no firmware-specific kernel work (plain HTTP link resolving, no
+  kstuff), no minimum firmware; clean-room `libc.prx` (6.02 / 12.70 / 13.60).
+  If your jailbreak has no elfldr, add `/data/homebrew/PPSA99420/switchd.elf`
+  to your loader's autoload list — the app will find the service on
+  127.0.0.1:34279 either way.
 
 ## How it works
 
@@ -48,28 +56,38 @@ console and unpacks it into EglantinePS5's folders.
   loopback) whenever the service isn't answering on **127.0.0.1:34279**.
   nexHEN / etaHEN run `elfldr` as part of the normal jailbreak stack, so no PC
   is used.
-- **Catalogue on console.** WordPress REST crawl of romslab Switch posts:
-  100/page (~9,600 games), medium cover URL per game, genre categories from the
-  post's categories. Cached to `/data/switchstore/catalog.tsv`; later launches
-  only refresh new posts.
+- **Catalogue on console.** WordPress REST crawl of five sources (romslab
+  posts, dlarchive `roms`, nswitchroms/romsns/romsswitch posts): 100/page with
+  covers via `_embed=wp:featuredmedia`, genre categories from each site's
+  categories (dlarchive's come from romsns.com by slug). Cached to
+  `/data/switchstore/catalog.tsv` (SS5); later launches only refresh new posts.
+  Observed on the live sources: 12,177 entries → 3,917 playable.
 - **UI.** Orbit-style dark storefront:
-  - top bar with online state and crawl/sync progress
+  - top bar with online state, crawl/sync progress, live download pill and
+    free-space note
   - sidebar categories (All Games, Recently Added, Action & Adventure, RPG,
     Puzzle & Strategy, Simulation, Fighting, Sports & Racing, Party, Education,
     Music & Fitness, First-Person Action, Switch 2, Switch Games) with counts
-  - 6×2 cover grid, selection glow, format badge, IN EGLANTINE badge
+  - 6×2 cover grid, pulsing selection halo, format badge, IN EGLANTINE badge
+  - detail view with ambient cover wash and date / format / source chips
   - covers fetched on demand through the service and cached on disk
-    (`/data/switchstore/covers/<mediaId>.img`)
+    (`/data/switchstore/covers/<mediaId>.img`); unsupported formats (AVIF)
+    fall back to the letter placeholder and are not re-requested
+  - Library storage meter, Downloads summary counts, screen-change fade
   - every category sorted **A → Z** by default; Triangle cycles A→Z / Z→A / NEWEST
-- **Source (v2.4.0).**
-  - **romslab.com** — WordPress catalogue. Only **FileKeeper** options are kept.
-    All DataNodes / 1Fichier / other hosts are dropped from the parsed options.
+- **Sources (v2.5.0).**
+  - **romslab.com** — WordPress catalogue; FileKeeper / Pixeldrain / direct
+    options are kept, everything else is dropped.
+  - **dlarchive.my.id** — `roms` post type; the Fast Drive anchors are parsed
+    into `dlarchive` options and resolved on the console via the dlarchive API.
+  - **nswitchroms.net / romsns.net / romsswitch.com** — posts parsed for
+    console-resolvable links (direct `berkasdrive` `.nsp`, FileKeeper).
   - **Console link verification.** `switchd` checks every indexed game once on
-    the console (page fetch → filtered options), persists the result
-    (`catalog.tsv` `check` column) and only serves games whose check is
-    "downloadable". The verifier
-    uses 6 worker threads with persistent libcurl handles (DNS/TLS reuse) so
-    the full pass takes a few minutes instead of tens of minutes.
+    the console (post content via WP API → filtered options), persists the
+    result (`catalog.tsv` `check` column) and only serves games whose check is
+    "downloadable". The verifier uses 6 worker threads with persistent libcurl
+    handles (DNS/TLS reuse) so the full pass takes a few minutes instead of tens
+    of minutes.
 - **Download flow.**
   1. Detail screen lists the console-resolvable download options (GAME /
      UPDATE / DLC, host label, filename). There are no DataNodes/1Fichier
@@ -79,6 +97,9 @@ console and unpacks it into EglantinePS5's folders.
      - **FileKeeper**: GET share link → countdown tag → wait → POST
        `op=download2&down_direct=1` → signed `fs*.filekeeper.net` URL.
      - **Pixeldrain**: public API `pixeldrain.com/api/file/<id>?download`.
+     - **dlarchive**: `files_api.php?action=file-url&id=<id>` → direct
+       `direct-stor.berkasdrive.com` URL.
+     - **direct** (`berkasdrive` etc.): used as-is.
   3. `switchd` downloads the file directly on the console with resume/progress
      and unpacks it with libarchive (ZIP/RAR/RAR5/7z, known passwords tried),
      or moves a direct `.nsp`/`.xci`/`.nsz`/`.nup` file.
@@ -131,11 +152,11 @@ powershell -File native\tools\deploy.ps1 -Host_ <console-ip>
 Files live in `/data/homebrew/PPSA99420/`; state lives in `/data/switchstore/`:
 
 ```
-catalog.tsv      cached catalogue (SS4)
+catalog.tsv      cached catalogue (SS5, all five sources)
 covers/          cached cover images
-posts/           parsed romslab download-option caches
+posts/           parsed download-option caches (keyed by global game id)
 downloads/       in-flight archives (deleted after unpack)
-library.tsv      installed game ids
+library.tsv      installed game ids (global game ids)
 service.log      switchd log
 ```
 
@@ -144,10 +165,11 @@ Optional testing hook: if `/data/switchstore.conf` contains
 that URL on startup (used during development; normally the file is absent).
 
 **No PC helper is needed.** The console resolves FileKeeper
-(`resolve_filekeeper()`) and Pixeldrain (`resolve_pixeldrain()`) links itself
-in `service/switchd.c`. DataNodes, 1Fichier, ouo.io, Cloudflare-gated hosts and
-multi-part listings are never exposed and games that only have those are
-marked excluded (`check=2`) and hidden from the catalogue.
+(`resolve_filekeeper()`), Pixeldrain (`resolve_pixeldrain()`) and dlarchive
+(`resolve_dlarchive()`) links itself in `service/switchd.c`. DataNodes,
+1Fichier, ouo.io, Cloudflare-gated hosts and multi-part listings are never
+exposed and games that only have those are marked excluded (`check=2`) and
+hidden from the catalogue.
 
 ## Source layout
 

@@ -33,7 +33,7 @@
 #include "json.h"
 #include "browser_dialog.h"
 
-#define APP_VERSION "2.4.0"
+#define APP_VERSION "2.5.0"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 #define SERVICE_ELF_1 "/data/homebrew/PPSA99420/switchd.elf"
 #define SERVICE_ELF_2 "/data/switchstore/switchd.elf"
@@ -103,6 +103,7 @@ typedef struct {
 typedef struct {
     int id, media, installed;
     char title[230], date[16], formats[32], cover[320];
+    char source[40];
     option_t opts[MAX_OPTIONS];
     int nopts;
     char err[200];
@@ -223,6 +224,8 @@ typedef struct {
     cover_entry_t covers[COVER_CACHE];
     unsigned int cover_tick;
     int cover_pending_media;
+    int cover_bad[32]; /* media ids whose image could not be decoded */
+    int ncover_bad;
 
     /* detail */
     detail_t d;
@@ -489,6 +492,18 @@ static void cover_clear_all(void) {
     }
 }
 
+/* Unsupported cover formats (e.g. AVIF) must not be re-requested forever. */
+static int cover_is_bad(int media) {
+    for (int i = 0; i < app.ncover_bad; i++)
+        if (app.cover_bad[i] == media) return 1;
+    return 0;
+}
+
+static void cover_mark_bad(int media) {
+    if (media <= 0 || cover_is_bad(media)) return;
+    if (app.ncover_bad < 32) app.cover_bad[app.ncover_bad++] = media;
+}
+
 /* ------------------------------------------------------------------ workers */
 
 static int start_job(job_t* j);
@@ -607,6 +622,7 @@ static int thread_main(void* arg) {
                 snprintf(d->date, sizeof d->date, "%.10s", jstr(jget(root, "date"), ""));
                 snprintf(d->formats, sizeof d->formats, "%s", jstr(jget(root, "formats"), "NSP"));
                 snprintf(d->cover, sizeof d->cover, "%s", jstr(jget(root, "cover"), ""));
+                snprintf(d->source, sizeof d->source, "%s", jstr(jget(root, "source"), "romslab.com"));
                 jval* opts = jget(root, "options");
                 int n = jlen(opts);
                 for (int i = 0; i < n && d->nopts < MAX_OPTIONS; i++) {
@@ -901,7 +917,7 @@ static void request_catalog(int offset, int append) {
 }
 
 static void request_cover(int media) {
-    if (g_job || media <= 0 || app.cover_pending_media) return;
+    if (g_job || media <= 0 || app.cover_pending_media || cover_is_bad(media)) return;
     job_t* j = calloc(1, sizeof(job_t));
     if (!j) return;
     j->kind = J_COVER;
@@ -1110,6 +1126,9 @@ static void consume_job(job_t* j) {
             int w = 0, h = 0;
             void* tex = ui_img_load(j->cover_buf, j->cover_len, &w, &h);
             if (tex) cover_put(j->cover_media, tex, w, h);
+            else cover_mark_bad(j->cover_media);
+        } else {
+            cover_mark_bad(j->a);
         }
         free(j->cover_buf);
         j->cover_buf = NULL;
@@ -1259,15 +1278,46 @@ static void fmt_int_commas(long long n, char* out, size_t cap) {
 
 static double now_sec(void) { return (double)SDL_GetTicks() / 1000.0; }
 
+static void draw_soft_orb(float cx, float cy, float r, uint32_t rgb, int alpha) {
+    for (int i = 0; i < 5; i++) {
+        float rr = r * (1.0f - (float)i * 0.18f);
+        int a = (int)((double)alpha * (double)(i + 1) / 5.0);
+        if (rr <= 1.0f || a <= 0) continue;
+        ui_circle(cx, cy, rr, ((uint32_t)a << 24) | rgb);
+    }
+}
+
 static void draw_background(void) {
     ui_gradient_v(0, 0, 1920, 1080, C_BG1, C_BG0);
     /* faint top sheen + whisper of Switch red in the corner */
     ui_gradient_v(0, 0, 1920, 240, 0x0DFFFFFF, 0x00FFFFFF);
     ui_gradient_h(1360, 0, 560, 260, 0x00E60012, 0x0FE60012);
+    /* slow drifting ambient orbs */
+    double t = now_sec();
+    draw_soft_orb(1580.0f + (float)cos(t * 0.13) * 170.0f, 220.0f + (float)sin(t * 0.17) * 90.0f, 320.0f, 0xE60012,
+                  0x12);
+    draw_soft_orb(230.0f + (float)cos(t * 0.10 + 1.7) * 150.0f, 860.0f + (float)sin(t * 0.12 + 0.6) * 100.0f,
+                  280.0f, 0x3B4BE8, 0x10);
+}
+
+/* Low-alpha cover wash behind a screen; the veil keeps the UI readable. */
+static void draw_ambient_cover(int media, int alpha, uint32_t veil_top, uint32_t veil_bottom) {
+    cover_entry_t* ce = media > 0 ? cover_find(media) : NULL;
+    if (ce && ce->tex) ui_img_draw_cover_alpha(ce->tex, ce->w, ce->h, 0, 0, 1920, 1080, alpha);
+    ui_gradient_v(0, 0, 1920, 1080, veil_top, veil_bottom);
 }
 
 static void draw_cover_placeholder(int x, int y, int w, int h, const char* title) {
     ui_round_rect_grad(x, y, w, h, 10, 0xFF25252Au, 0xFF141416u);
+    /* slow moving sheen while the real cover is still loading */
+    {
+        double ph = fmod(now_sec() * 0.35 + (double)((x * 7 + y * 13) % 97) / 97.0, 1.0);
+        int sw = 54;
+        int sx = x - sw + (int)((double)(w + sw) * ph);
+        int x0 = sx < x + 6 ? x + 6 : sx;
+        int x1 = sx + sw > x + w - 6 ? x + w - 6 : sx + sw;
+        if (x1 > x0 + 2 && h > 24) ui_rect(x0, y + 10, x1 - x0, h - 20, 0x09FFFFFFu);
+    }
     char initial[8];
     initial[0] = 0;
     const char* p = title ? title : "";
@@ -1286,8 +1336,12 @@ static void draw_cover_placeholder(int x, int y, int w, int h, const char* title
 }
 
 static void draw_focus_glow(int x, int y, int w, int h, int r) {
-    ui_round_rect_outline(x - 16, y - 16, w + 32, h + 32, r + 12, 10, 0x0BFFFFFFu);
-    ui_round_rect_outline(x - 10, y - 10, w + 20, h + 20, r + 7, 6, 0x16FFFFFFu);
+    /* gentle breathing pulse on the selection halo */
+    double p = 0.5 + 0.5 * sin(now_sec() * 2.4);
+    int a1 = 0x0A + (int)(0x06 * p);
+    int a2 = 0x15 + (int)(0x0B * p);
+    ui_round_rect_outline(x - 16, y - 16, w + 32, h + 32, r + 12, 10, ((uint32_t)a1 << 24) | 0xFFFFFFu);
+    ui_round_rect_outline(x - 10, y - 10, w + 20, h + 20, r + 7, 6, ((uint32_t)a2 << 24) | 0xFFFFFFu);
 }
 
 static void draw_focus_ring(int x, int y, int w, int h, int r) {
@@ -1304,6 +1358,15 @@ static void draw_progress_pill(int x, int y, int w, int h, double frac, uint32_t
         if (fw < h) fw = h;
         if (fw > w) fw = w;
         ui_round_rect(x, y, fw, h, h / 2, col);
+        if (frac < 1.0 && h >= 6 && fw > 12) {
+            /* travelling sheen inside the filled part */
+            int sw = fw < 90 ? fw : 90;
+            double t = fmod(now_sec() * 0.55, 1.0);
+            int sx = x + (int)((double)fw * t) - sw / 2;
+            if (sx < x) sx = x;
+            if (sx + sw > x + fw) sx = x + fw - sw;
+            if (sw > 6 && sx >= x) ui_round_rect(sx, y + 1, sw, h - 2, (h - 2) / 2, 0x2EFFFFFFu);
+        }
     }
 }
 
@@ -1524,8 +1587,9 @@ static void draw_topbar(void) {
     draw_tab(tx, 28, 46, "Downloads", app.screen == SCR_DOWNLOADS, dl_badge);
 
     /* status cluster, right aligned */
-    char l1[128], l2[128];
+    char l1[128], l2[160];
     uint32_t dot = C_GREEN;
+    int dl_active = 0;
     if (app.online) {
         char num[32];
         fmt_int_commas(app.catalog_count, num, sizeof num);
@@ -1537,9 +1601,19 @@ static void draw_topbar(void) {
             dot = C_AMBER;
             snprintf(l1, sizeof l1, "ONLINE  ·  %s GAMES", num);
             snprintf(l2, sizeof l2, "checking game links on console  ·  %d left", app.verify_pending);
+        } else if (app.job_state[0] && !strcmp(app.job_state, "downloading") && app.job_total > 0) {
+            dl_active = 1;
+            snprintf(l1, sizeof l1, "ONLINE  ·  %s GAMES", num);
+            snprintf(l2, sizeof l2, "downloading on console  ·  %d%%", (int)(100.0 * app.job_got / app.job_total));
         } else {
             snprintf(l1, sizeof l1, "ONLINE  ·  %s GAMES", num);
-            snprintf(l2, sizeof l2, "playable catalogue · links resolved on console");
+            if (app.free_known && app.free_bytes > 0) {
+                char fb[24];
+                fmt_bytes(app.free_bytes, fb, sizeof fb);
+                snprintf(l2, sizeof l2, "playable catalogue · links resolved on console  ·  %s free", fb);
+            } else {
+                snprintf(l2, sizeof l2, "playable catalogue · links resolved on console");
+            }
         }
     } else {
         dot = C_RED2;
@@ -1553,6 +1627,9 @@ static void draw_topbar(void) {
     if (app.online && app.crawling && app.crawl_pages > 0) {
         int pw = 420, px = 1820 - pw, py = 86;
         draw_progress_pill(px, py, pw, 4, (double)app.crawl_page / (double)app.crawl_pages, C_WHITE);
+    } else if (dl_active) {
+        int pw = 420, px = 1820 - pw, py = 86;
+        draw_progress_pill(px, py, pw, 4, app.job_got / app.job_total, C_GREEN);
     }
     ui_rect(0, 100, 1920, 1, C_LINE);
 }
@@ -1918,10 +1995,20 @@ static void draw_job_panel(int x, int y, int w, int h) {
     }
 }
 
+static int draw_chip(int x, int y, const char* text, uint32_t fg) {
+    int tw = ui_text_w(F_SMALL, text);
+    int w = tw + 30, h = 34;
+    ui_round_rect(x, y, w, h, 17, 0x16FFFFFFu);
+    ui_round_rect_outline(x, y, w, h, 17, 1, 0x24FFFFFFu);
+    ui_text(F_SMALL, x + 15, y + (h - ui_text_h(F_SMALL)) / 2 - 1, text, fg);
+    return w;
+}
+
 static void draw_detail(void) {
-    draw_background();
-    draw_topbar();
     detail_t* d = &app.d;
+    draw_background();
+    draw_ambient_cover(d->media, 0x6E, 0xB4050506u, 0xE0050506u);
+    draw_topbar();
 
     /* left cover panel */
     const int cx = 100, cy = 146, cw = 400, ch = 600;
@@ -1945,12 +2032,15 @@ static void draw_detail(void) {
     int th = ui_text_wrap(F_H1, x, ty, w, 2, d->title, C_TEXT);
     int my = ty + th + 8;
 
-    char pd[32], meta[320];
-    pretty_date(d->date, pd, sizeof pd);
-    const char* src_name = "romslab.com";
-    if (pd[0]) snprintf(meta, sizeof meta, "%s   ·   %s   ·   %s", pd, d->formats[0] ? d->formats : "NSP", src_name);
-    else snprintf(meta, sizeof meta, "%s   ·   %s", d->formats[0] ? d->formats : "NSP", src_name);
-    ui_text(F_SM, x, my, meta, C_TEXT2);
+    /* meta chips: date · format · source */
+    {
+        char pd[32];
+        pretty_date(d->date, pd, sizeof pd);
+        int px = x, py = my - 2;
+        if (pd[0]) px += draw_chip(px, py, pd, C_TEXT2) + 10;
+        px += draw_chip(px, py, d->formats[0] ? d->formats : "NSP", C_TEXT2) + 10;
+        draw_chip(px, py, d->source[0] ? d->source : "romslab.com", C_TEXT2);
+    }
 
     int div_y = my + 40;
     ui_rect(x, div_y, w, 1, C_LINE2);
@@ -2103,6 +2193,19 @@ static void draw_library(void) {
         ui_round_rect_outline(x, y, w, 52, 26, 1, 0x22FFFFFFu);
         ui_circle((float)(x + 25), (float)(y + 26), 4.0f, C_GREEN);
         ui_text(F_SM, x + 40, y + (52 - ui_text_h(F_SM)) / 2 - 1, fb, C_TEXT);
+        if (app.total_bytes > 0) {
+            double used = (app.total_bytes - app.free_bytes) / app.total_bytes;
+            if (used < 0) used = 0;
+            if (used > 1) used = 1;
+            int bw = w - 16;
+            uint32_t ucol = used > 0.90 ? C_RED2 : used > 0.75 ? C_AMBER : C_GREEN;
+            ui_round_rect(x + 8, y + 62, bw, 8, 4, 0x24FFFFFFu);
+            int fw = (int)((double)bw * used + 0.5);
+            if (fw > 0) ui_round_rect(x + 8, y + 62, fw, 8, 4, ucol);
+            char ub[64];
+            snprintf(ub, sizeof ub, "%.0f%% of storage used", used * 100.0);
+            ui_text_right(F_TINY, 1820, y + 76, ub, C_TEXT3);
+        }
     }
 
     draw_library_panel(100, 256, 850, 700, "GAMES", g_egl_roms, g_egl_roms_n,
@@ -2150,6 +2253,19 @@ static void draw_downloads(void) {
     else
         snprintf(sub, sizeof sub, "%d in this session  ·  downloads are resolved and saved straight into EglantinePS5", app.ndl);
     ui_text(F_SM, 102, 188, sub, C_TEXT3);
+    if (app.ndl > 0) {
+        int nact = 0, ndone = 0, nfail = 0;
+        for (int i = 0; i < app.ndl; i++) {
+            const char* st = app.dl[i].state;
+            if (!strcmp(st, "done")) ndone++;
+            else if (!strcmp(st, "failed")) nfail++;
+            else if (!strcmp(st, "cancelled")) continue;
+            else nact++;
+        }
+        char sm[128];
+        snprintf(sm, sizeof sm, "%d active  ·  %d done  ·  %d failed", nact, ndone, nfail);
+        ui_text_right(F_SM, 1820, 136, sm, C_TEXT3);
+    }
 
     if (app.ndl == 0) {
         const int x = 100, y = 260, w = 1720, h = 660;
@@ -2488,7 +2604,7 @@ static void update_download_flow(void) {
 static void update_cover_prefetch(void) {
     if (!app.online || g_job || app.cover_pending_media || job_active_now()) return;
     if (app.screen == SCR_DETAIL) {
-        if (app.d.media > 0 && !cover_find(app.d.media)) {
+        if (app.d.media > 0 && !cover_find(app.d.media) && !cover_is_bad(app.d.media)) {
             request_cover(app.d.media);
             return;
         }
@@ -2497,7 +2613,7 @@ static void update_cover_prefetch(void) {
     /* selected tile first */
     if (app.sel >= 0 && app.sel < app.n) {
         cat_item_t* sel = &app.items[app.sel];
-        if (sel->media > 0 && !cover_find(sel->media)) {
+        if (sel->media > 0 && !cover_find(sel->media) && !cover_is_bad(sel->media)) {
             request_cover(sel->media);
             return;
         }
@@ -2507,7 +2623,7 @@ static void update_cover_prefetch(void) {
             int idx = (app.top_row + r) * COLS + c;
             if (idx >= app.n) break;
             cat_item_t* it = &app.items[idx];
-            if (it->media > 0 && !cover_find(it->media)) {
+            if (it->media > 0 && !cover_find(it->media) && !cover_is_bad(it->media)) {
                 request_cover(it->media);
                 return;
             }
@@ -2542,6 +2658,8 @@ int main(void) {
     unsigned int frames = 0;
     unsigned int start_ms = SDL_GetTicks();
     last_status_ms = start_ms - 30000;
+    int fade_screen = -1;
+    double fade_t0 = 0.0;
 
     while (g_running) {
         Uint32 now = SDL_GetTicks();
@@ -2634,10 +2752,22 @@ int main(void) {
 
         /* ---- draw ---- */
         ui_begin();
+        if (app.screen != fade_screen) {
+            fade_screen = app.screen;
+            fade_t0 = now_sec();
+        }
         if (app.screen == SCR_CATALOG) draw_catalog();
         else if (app.screen == SCR_DETAIL) draw_detail();
         else if (app.screen == SCR_DOWNLOADS) draw_downloads();
         else draw_library();
+        {
+            /* quick fade-in when the screen changes */
+            double fdt = now_sec() - fade_t0;
+            if (fdt >= 0.0 && fdt < 0.22) {
+                int fa = (int)(215.0 * (1.0 - fdt / 0.22));
+                if (fa > 0) ui_rect(0, 0, 1920, 1080, ((uint32_t)fa << 24));
+            }
+        }
         if (!frames) SDL_ClearError();
         ui_end();
         if (++frames == 1) logmsg("first frame presented (sdl error='%s')", SDL_GetError());

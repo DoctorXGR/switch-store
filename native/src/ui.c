@@ -624,6 +624,39 @@ void ui_img_draw_cover(void* tex, int tw, int th, int x, int y, int w, int h) {
     SDL_RenderCopy(g_ren, (SDL_Texture*)tex, &s, &d);
 }
 
+void ui_img_draw_cover_alpha(void* tex, int tw, int th, int x, int y, int w, int h, int alpha) {
+    if (!tex || tw <= 0 || th <= 0 || w <= 0 || h <= 0) return;
+    double target = (double)w / (double)h;
+    double src = (double)tw / (double)th;
+    SDL_Rect s;
+    if (src > target) {
+        s.h = th;
+        s.w = (int)((double)th * target + 0.5);
+        s.x = (tw - s.w) / 2;
+        s.y = 0;
+    } else {
+        s.w = tw;
+        s.h = (int)((double)tw / target + 0.5);
+        s.x = 0;
+        s.y = (th - s.h) / 2;
+    }
+    if (s.w > tw) s.w = tw;
+    if (s.h > th) s.h = th;
+    if (s.x < 0) s.x = 0;
+    if (s.y < 0) s.y = 0;
+    SDL_Texture* t = (SDL_Texture*)tex;
+    Uint8 old = 255;
+    SDL_GetTextureAlphaMod(t, &old);
+    SDL_BlendMode oldmode = SDL_BLENDMODE_NONE;
+    SDL_GetTextureBlendMode(t, &oldmode);
+    SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureAlphaMod(t, (Uint8)(alpha < 0 ? 0 : alpha > 255 ? 255 : alpha));
+    SDL_Rect d = {x, y, w, h};
+    SDL_RenderCopy(g_ren, t, &s, &d);
+    SDL_SetTextureAlphaMod(t, old);
+    SDL_SetTextureBlendMode(t, oldmode);
+}
+
 void ui_img_draw_cover_anchor(void* tex, int tw, int th, int x, int y, int w, int h, float anchor_x) {
     if (!tex || tw <= 0 || th <= 0 || w <= 0 || h <= 0) return;
     double target = (double)w / (double)h;

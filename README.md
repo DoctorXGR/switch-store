@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.4.0-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.5.0-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99420-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -46,31 +46,49 @@ pages and files you ask it to, on your own network.
 
 ## Native PS5 app (`native/`)
 
-> **v2.4.0 — fully console-only.** No PC helper, no PC server, no browser dialog
-> and no firmware-specific kernel work.
+> **v2.5.0 — five sources, ~3,900 playable games, fancier UI.** Fully
+> console-only: no PC helper, no PC server, no browser dialog and no
+> firmware-specific kernel work.
 
 - **Self-contained.** `switchd.elf` ships with libcurl + OpenSSL + libarchive +
   SQLite. The SDL app starts it automatically by streaming the ELF to the
   console's payload loader (`elfldr`, port `9021`) whenever the service isn't
   answering on `127.0.0.1:34279`.
-- **Catalogue on console.** Crawls romslab's WordPress REST index (100 posts a
-  page, ~9,600 games), caches it to `/data/switchstore/catalog.tsv`, and only
-  refreshes new posts on later launches.
+- **Catalogue on console — five sources.** The service crawls every source's
+  WordPress REST index on the console, caches everything to
+  `/data/switchstore/catalog.tsv` (per-source ids), and only refreshes new posts
+  on later launches:
+
+  | Source | Size | Console-resolvable flow |
+  | --- | --- | --- |
+  | **romslab.com** | ~9,600 posts | **FileKeeper** countdown → signed `fs*.filekeeper.net` URL (Pixeldrain / direct links too) |
+  | **dlarchive.my.id** | ~2,100 ROMs | Fast Drive id → `files_api.php?action=file-url` → direct `direct-stor.berkasdrive.com` URL |
+  | **nswitchroms.net** | ~205 posts | direct `berkasdrive` `.nsp` links (+ a few FileKeeper) |
+  | **romsns.net** | ~124 posts | direct `berkasdrive` `.nsp` links |
+  | **romsswitch.com** | ~144 posts | direct `berkasdrive` `.nsp` links |
+
+  romsns.com's genre map is joined onto dlarchive posts by slug so those games
+  land in the right sidebar categories too.
 - **Verified before it's shown.** The service checks every indexed game once on
-  the console and only lists games with a link it can resolve itself over plain
-  HTTP — **FileKeeper** (countdown flow) and **Pixeldrain** (public API). Games
-  that only exist on DataNodes / 1Fichier / ouo.io / Cloudflare-gated hosts are
-  excluded from the catalogue.
+  the console (post content via the WP API, options parsed, cached) and only
+  lists games with a link it can resolve itself over plain HTTP. Games that
+  only exist on DataNodes / 1Fichier / ouo.io / Cloudflare-gated hosts are
+  excluded from the catalogue. Full pass observed on the live sources:
+  **12,177 indexed → 3,917 playable** (romslab 1,435 · dlarchive 2,097 ·
+  nswitchroms 117 · romsns 121 · romsswitch 141).
 - **Unpacked on the console.** Archives (ZIP / RAR / RAR5 / 7z) are unpacked
   with libarchive; only the `.nsp` / `.xci` / `.nsz` / `.nup` files are kept and
   the archive is deleted straight away. A direct `.nsp` download is moved as-is.
   - games → `/data/eglantineps5/roms`
   - updates & DLC → `/data/eglantineps5/updates`
 - **An actual storefront, not a list.** Orbit-style dark UI: sidebar categories
-  with counts, 6×2 cover grid with selection glow and format badge, detail view,
-  Downloads tab (progress %, speed, state) and a Library tab. Covers are fetched
-  through the service and cached on disk. Every category sorts **A → Z** by
-  default; Triangle cycles A→Z / Z→A / NEWEST.
+  with counts, 6×2 cover grid with a pulsing selection halo and format badge,
+  detail view with an ambient cover wash and date / format / source chips,
+  Downloads tab (progress %, speed, state, sheen on live bars), Library tab with
+  a storage meter, slow drifting background orbs, a live download pill in the
+  top bar and a quick fade between screens. Covers are fetched through the
+  service and cached on disk. Every category sorts **A → Z** by default;
+  Triangle cycles A→Z / Z→A / NEWEST.
 - **No minimum firmware check.** Metadata requests no minimum system software;
   the clean-room `libc.prx` runtime is verified on firmware 6.02, 12.70 and 13.60.
   Works on any jailbroken PS5 where homebrew titles can launch from
@@ -207,9 +225,18 @@ Verified on a real PS5 (firmware 13.60):
   `/data/eglantineps5/updates/*.nsp`; direct `.nsp` → `roms/`; downloads folder
   is empty after unpacking
 
-Verified on the PC side:
+Verified on the PC side (v2.5.0 service logic, host build against the live
+sources):
 
-- catalogue crawler: 9,597 Switch games indexed from 10,109 posts in ~100 s
+- full crawl of all five sources: 12,177 catalogue entries, 131 pages
+- verification pass: 3,917 playable, 8,260 excluded, 0 pending
+- categories mapped from per-site genre names (plus the dlarchive ← romsns slug
+  join)
+- dlarchive flow end to end: detail options → `files_api.php` resolve →
+  direct `berkasdrive` download → `.nsp` moved into `updates/`
+- quick refresh on restart: 0 new entries in ~30 s across all sources
+- catalogue crawler (PC storefront): 9,597 Switch games indexed from 10,109
+  posts in ~100 s
 - RomM contract read from EglantinePS5's own source (`headless/remote/romm/`):
   `/api/platforms`, `/api/roms`, ranged content requests with `206`/`416`,
   Bearer and Basic auth
@@ -217,9 +244,11 @@ Verified on the PC side:
   ranged content request
 - storefront in a real browser
 
-Not verified: a live download of a real game from romslab's FileKeeper mirror
-end-to-end on the console (the link-resolve and unpack steps were each exercised
-separately).
+Not verified: the v2.5.0 app UI and a live full-size game download on the
+console (the console was offline when v2.5.0 was built; the link-resolve,
+download and unpack steps were exercised on the host build instead). A live
+romslab FileKeeper game download on the console was also never exercised end to
+end (resolve and unpack were each exercised separately).
 
 ## Things that will bite
 
@@ -237,6 +266,12 @@ separately).
   mirrored so the console never needs the internet for them.
 - **1Fichier / nswvault were removed in v2.4.0.** Their free downloads enforce a
   per-IP cooldown that cannot be resolved on the console.
+- **dlarchive old `mpu_…` ids are dead.** A handful of dlarchive posts (≈16)
+  still carry `mpu_<uuid>` Fast Drive ids that the API answers 404 for; the
+  verifier excludes them like any other game with no working option.
+- **Some dlarchive covers are AVIF.** The SDL image decoder ships PNG/JPG/WEBP,
+  so those few fall back to the letter placeholder (the app remembers and does
+  not re-request them).
 - **Never launch a second download while another job is active** — the service
   cancels the previous job and serialises jobs.
 - **Legacy PC link resolver:** `lib/datanodes-resolver.mjs` drives a hidden Edge

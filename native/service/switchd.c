@@ -35,7 +35,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.4.0"
+#define SVC_VERSION "2.5.0"
 #define ROMSLAB "https://romslab.com"
 /* nswvault.com (1Fichier) was dropped in 2.4.0: 1Fichier's free downloads
    are per-IP rate limited ("you must wait N minutes", 10-60+ min), which
@@ -47,6 +47,18 @@
    console, so they are excluded without fetching every old post. */
 #define ROMSLAB_CUTOFF_DATE "2026-04-18"
 #define DETAIL_CACHE_V "4"
+/* Multi-source catalogue (2.5.0). Global game ids are src * SRC_BASE + postId,
+   so romslab ids stay unchanged (src 0) and every other source gets its own
+   band. Old nswvault/1Fichier ids (1000000 + post) sit in the purge band
+   between LEGACY_NSWVAULT_BASE and SRC_BASE. */
+#define SRC_BASE 100000000
+enum { SRC_ROMSLAB = 0, SRC_DLARCHIVE = 1, SRC_NSWITCHROMS = 2, SRC_ROMSNS = 3, SRC_ROMSSWITCH = 4 };
+#define DLARCHIVE "https://dlarchive.my.id"
+#define DLARCHIVE_API "https://uptobox.dlarchive.my.id/files_api.php"
+#define ROMSNS_COM "https://romsns.com"
+#define SITE_NSWITCHROMS "https://nswitchroms.net"
+#define SITE_ROMSNS "https://romsns.net"
+#define SITE_ROMSSWITCH "https://romsswitch.com"
 #define UA_CHROME "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 /* ------------------------------------------------------------------ util */
@@ -378,6 +390,69 @@ static int cat_bit(int id) {
     return -1;
 }
 
+/* Global game id helpers: gid = src * SRC_BASE + postId. */
+static int gid_make(int src, int post) { return src * SRC_BASE + post; }
+static int gid_src(int gid) { return gid / SRC_BASE; }
+static int gid_post(int gid) { return gid % SRC_BASE; }
+
+static const char* src_label(int src) {
+    switch (src) {
+        case SRC_DLARCHIVE: return "dlarchive.my.id";
+        case SRC_NSWITCHROMS: return "nswitchroms.net";
+        case SRC_ROMSNS: return "romsns.net";
+        case SRC_ROMSSWITCH: return "romsswitch.com";
+        default: return "romslab.com";
+    }
+}
+
+static const char* src_site(int src) {
+    switch (src) {
+        case SRC_DLARCHIVE: return DLARCHIVE;
+        case SRC_NSWITCHROMS: return SITE_NSWITCHROMS;
+        case SRC_ROMSNS: return SITE_ROMSNS;
+        case SRC_ROMSSWITCH: return SITE_ROMSSWITCH;
+        default: return ROMSLAB;
+    }
+}
+
+/* Build the catalogue mask for a category name from the newer sources (0 when unknown). */
+static uint32_t cat_mask_for_name(const char* name) {
+    if (!name || !*name) return 0;
+    char low[96];
+    snprintf(low, sizeof low, "%s", name);
+    for (char* p = low; *p; p++) *p = (char)tolower((unsigned char)*p);
+    uint32_t mask = 0;
+    int b;
+    if (strstr(low, "role") || strstr(low, "rpg")) { b = cat_bit(7); if (b >= 0) mask |= 1u << b; }
+    if (strstr(low, "action") || strstr(low, "adventure") || strstr(low, "platform") || strstr(low, "arcade") ||
+        strstr(low, "hack") || strstr(low, "stealth") || strstr(low, "horror") || strstr(low, "survival") ||
+        strstr(low, "beat") || strstr(low, "visual novel") || strstr(low, "point") || strstr(low, "shoot")) {
+        b = cat_bit(5); if (b >= 0) mask |= 1u << b;
+    }
+    if (strstr(low, "fight")) { b = cat_bit(18); if (b >= 0) mask |= 1u << b; }
+    if (strstr(low, "first person") || strstr(low, "first-person") || strstr(low, "shooter") || strstr(low, "shooting")) {
+        b = cat_bit(6); if (b >= 0) mask |= 1u << b;
+    }
+    if (strstr(low, "music") || strstr(low, "dance") || strstr(low, "fitness") || strstr(low, "rhythm") ||
+        strstr(low, "training")) {
+        b = cat_bit(9); if (b >= 0) mask |= 1u << b;
+    }
+    if (strstr(low, "party") || strstr(low, "multiplayer")) { b = cat_bit(8); if (b >= 0) mask |= 1u << b; }
+    if (strstr(low, "puzzle") || strstr(low, "strategy") || strstr(low, "tactic") || strstr(low, "board") ||
+        strstr(low, "card") || strstr(low, "roguelike") || strstr(low, "deckbuilder")) {
+        b = cat_bit(4); if (b >= 0) mask |= 1u << b;
+    }
+    if (strstr(low, "simulat") || strstr(low, "lifestyle") || strstr(low, "practical")) {
+        b = cat_bit(11); if (b >= 0) mask |= 1u << b;
+    }
+    if (strstr(low, "rac") || strstr(low, "sport") || strstr(low, "kart")) { b = cat_bit(10); if (b >= 0) mask |= 1u << b; }
+    if (strstr(low, "education") || strstr(low, "study")) { b = cat_bit(12); if (b >= 0) mask |= 1u << b; }
+    return mask;
+}
+
+static void html_unescape(const char* in, char* out, size_t cap);
+static void text_of_range(const char* s, size_t n, char* out, size_t cap);
+
 static void clean_title(const char* in, char* out, size_t cap) {
     snprintf(out, cap, "%s", in ? in : "");
     /* romslab titles sometimes use a UTF-8 non-breaking space before
@@ -424,6 +499,43 @@ static void clean_title(const char* in, char* out, size_t cap) {
     }
     size_t n = strlen(out);
     while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t')) out[--n] = 0;
+}
+
+/* Title cleanup for the newer WordPress sources. Their titles look like
+   "Download Super Mario Party Jamboree Switch NSP XCI" or
+   "Just Dance 2023 Edition Free Download Switch NSP ROM (Offline)". */
+static void clean_title_new(const char* raw, char* out, size_t cap) {
+    char buf[400];
+    char tmp[400];
+    html_unescape(raw ? raw : "", buf, sizeof buf);
+    snprintf(tmp, sizeof tmp, "%s", buf);
+    for (char* p = tmp; p[0] && p[1];) {
+        if ((unsigned char)p[0] == 0xC2 && (unsigned char)p[1] == 0xA0) {
+            p[0] = ' ';
+            memmove(p + 1, p + 2, strlen(p + 2) + 1);
+        } else {
+            p++;
+        }
+    }
+    if (!strncasecmp(tmp, "download ", 9)) memmove(tmp, tmp + 9, strlen(tmp + 9) + 1);
+    char base[400];
+    clean_title(tmp, base, sizeof base);
+    char low[400];
+    snprintf(low, sizeof low, "%s", base);
+    for (char* p = low; *p; p++) *p = (char)tolower((unsigned char)*p);
+    size_t cut = strlen(base);
+    const char* marks[] = {" switch", " nsp", " xci", " nsz", " nup", " rom", " (nsp", " (xci", " full game",
+                           " free download", " download", " guide", " for nintendo", " nintendo switch", " [20"};
+    for (size_t i = 0; i < sizeof marks / sizeof marks[0]; i++) {
+        const char* m = strstr(low, marks[i]);
+        if (m && m > low && (size_t)(m - low) < cut) cut = (size_t)(m - low);
+    }
+    if (cut < strlen(base)) base[cut] = 0;
+    size_t n = strlen(base);
+    while (n > 0 && (base[n - 1] == ' ' || base[n - 1] == '-' || base[n - 1] == '|' || base[n - 1] == ',' ||
+                     base[n - 1] == ':'))
+        base[--n] = 0;
+    snprintf(out, cap, "%s", base);
 }
 
 static void formats_of(const char* slug, const char* title, char* out, size_t cap) {
@@ -479,7 +591,7 @@ static void save_catalog_locked(void) {
     snprintf(tmp, sizeof tmp, CATALOG_FILE ".tmp");
     FILE* f = fopen(tmp, "w");
     if (!f) return;
-    fprintf(f, "SS4\t%d\n", g_ngames);
+    fprintf(f, "SS5\t%d\n", g_ngames);
     for (int i = 0; i < g_ngames; i++) {
         game_t* g = &g_games[i];
         char title[230], slug[170], cover[320];
@@ -501,12 +613,13 @@ static void load_catalog(void) {
     if (!f) return;
     char line[2048];
     if (!fgets(line, sizeof line, f) ||
-        (strncmp(line, "SS2\t", 4) != 0 && strncmp(line, "SS3\t", 4) != 0 && strncmp(line, "SS4\t", 4) != 0)) {
+        (strncmp(line, "SS2\t", 4) != 0 && strncmp(line, "SS3\t", 4) != 0 && strncmp(line, "SS4\t", 4) != 0 &&
+         strncmp(line, "SS5\t", 4) != 0)) {
         fclose(f);
         return;
     }
-    int ss3 = strncmp(line, "SS2\t", 4) != 0;
-    int ss4 = strncmp(line, "SS4\t", 4) == 0;
+    int ss2 = strncmp(line, "SS2\t", 4) == 0;
+    int ss5 = strncmp(line, "SS5\t", 4) == 0;
     int dropped = 0;
     while (fgets(line, sizeof line, f)) {
         char* nl = strpbrk(line, "\r\n");
@@ -514,7 +627,7 @@ static void load_catalog(void) {
         if (!line[0]) continue;
         char* fields[9];
         int nf = 0;
-        int want = ss3 ? 9 : 8;
+        int want = ss2 ? 8 : 9;
         char* p = line;
         while (nf < want) {
             fields[nf++] = p;
@@ -524,9 +637,12 @@ static void load_catalog(void) {
             p = t + 1;
         }
         if (nf < 8) continue;
-        if (atoi(fields[0]) >= LEGACY_NSWVAULT_BASE) {
-            dropped++;
-            continue; /* removed 1Fichier / nswvault source */
+        {
+            int gid0 = atoi(fields[0]);
+            if (gid0 >= LEGACY_NSWVAULT_BASE && gid0 < SRC_BASE) {
+                dropped++;
+                continue; /* removed 1Fichier / nswvault source */
+            }
         }
         if (g_ngames >= g_cap) {
             int nc = g_cap ? g_cap * 2 : 1024;
@@ -545,19 +661,19 @@ static void load_catalog(void) {
         snprintf(g->slug, sizeof g->slug, "%s", fields[5]);
         clean_title(fields[6], g->title, sizeof g->title);
         snprintf(g->cover, sizeof g->cover, "%s", fields[7]);
-        if (ss3 && nf >= 9) {
+        if (!ss2 && nf >= 9) {
             g->check = (unsigned char)atoi(fields[8]);
             if (g->check > 3) g->check = 0;
             if (g->check == 3) g->check = 0; /* interrupted verification */
         } else {
-            g->check = initial_check(g->wp_id, g->date);
+            g->check = gid_src(g->wp_id) == SRC_ROMSLAB ? initial_check(g->wp_id, g->date) : 0;
         }
         g_ngames++;
     }
     fclose(f);
-    slog("catalogue loaded: %d games%s%s", g_ngames, ss4 ? "" : " (migrated)", dropped ? " - dropped nswvault entries" : "");
+    slog("catalogue loaded: %d games%s%s", g_ngames, ss5 ? "" : " (migrated)", dropped ? " - dropped nswvault entries" : "");
     if (dropped) slog("catalogue: purged %d removed nswvault/1Fichier entries", dropped);
-    if (!ss4 || dropped) save_catalog_locked();
+    if (!ss5 || dropped) save_catalog_locked();
 }
 
 /* Insert or update a game. Caller holds g_cat_lock. Returns 1 if new. */
@@ -587,7 +703,7 @@ static int upsert_game_locked(int wp_id, int media_id, uint32_t catmask, const c
     if (date && *date) snprintf(g->date, sizeof g->date, "%.10s", date);
     if (cover && *cover) snprintf(g->cover, sizeof g->cover, "%s", cover);
     formats_of(g->slug, g->title, g->formats, sizeof g->formats);
-    if (isnew) g->check = initial_check(g->wp_id, g->date);
+    if (isnew) g->check = gid_src(g->wp_id) == SRC_ROMSLAB ? initial_check(g->wp_id, g->date) : 0;
     return isnew;
 }
 
@@ -665,7 +781,7 @@ static size_t wp_totals_header(char* data, size_t size, size_t n, void* ud) {
     return len;
 }
 
-static void probe_wp_totals(wp_totals_t* t) {
+static void probe_wp_totals_url(const char* url, wp_totals_t* t) {
     t->total = 0;
     t->pages = 0;
     CURL* c = curl_easy_init();
@@ -677,7 +793,7 @@ static void probe_wp_totals(wp_totals_t* t) {
     if (!m.data) { curl_easy_cleanup(c); return; }
     m.cap = 8192;
     curl_common(c, 30);
-    curl_easy_setopt(c, CURLOPT_URL, ROMSLAB "/wp-json/wp/v2/posts?per_page=1&_fields=id");
+    curl_easy_setopt(c, CURLOPT_URL, url);
     curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, wp_totals_header);
     curl_easy_setopt(c, CURLOPT_HEADERDATA, t);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
@@ -687,8 +803,140 @@ static void probe_wp_totals(wp_totals_t* t) {
     free(m.data);
 }
 
+static void probe_wp_totals(wp_totals_t* t) {
+    probe_wp_totals_url(ROMSLAB "/wp-json/wp/v2/posts?per_page=1&_fields=id", t);
+}
+
+/* Cover URL from a WP REST response requested with _embed=wp:featuredmedia. */
+static void embedded_cover(cJSON* it, char* out, size_t cap) {
+    out[0] = 0;
+    cJSON* emb = cJSON_GetObjectItemCaseSensitive(it, "_embedded");
+    cJSON* fm = emb ? cJSON_GetObjectItemCaseSensitive(emb, "wp:featuredmedia") : NULL;
+    cJSON* first = (fm && cJSON_IsArray(fm)) ? cJSON_GetArrayItem(fm, 0) : NULL;
+    if (!first) return;
+    cJSON* md = cJSON_GetObjectItemCaseSensitive(first, "media_details");
+    cJSON* sizes = md ? cJSON_GetObjectItemCaseSensitive(md, "sizes") : NULL;
+    const char* best = "";
+    if (sizes) {
+        const char* names[] = {"medium", "large", "thumbnail"};
+        for (int k = 0; k < 3; k++) {
+            cJSON* sz = cJSON_GetObjectItemCaseSensitive(sizes, names[k]);
+            const char* u = js(sz, "source_url");
+            if (u && *u) { best = u; break; }
+        }
+    }
+    if (!*best) best = js(first, "source_url");
+    snprintf(out, cap, "%s", best);
+}
+
+/* Site category id -> catalogue bit mask (loaded once per crawl/site). */
+typedef struct {
+    int ids[96];
+    uint32_t masks[96];
+    int n;
+} catmap_t;
+
+static void catmap_load(const char* base, catmap_t* m) {
+    m->n = 0;
+    char url[512];
+    snprintf(url, sizeof url, "%s/wp-json/wp/v2/categories?per_page=100&_fields=id,name", base);
+    char* body = NULL;
+    size_t len = 0;
+    long st = 0;
+    if (curl_get_mem(url, &body, &len, &st, 25, 512 * 1024) != 0 || st != 200 || !body) { free(body); return; }
+    cJSON* root = cJSON_ParseWithLength(body, len);
+    free(body);
+    if (!root || !cJSON_IsArray(root)) { cJSON_Delete(root); return; }
+    cJSON* it = NULL;
+    cJSON_ArrayForEach(it, root) {
+        int id = ji(it, "id", 0);
+        uint32_t mask = cat_mask_for_name(js(it, "name"));
+        if (id > 0 && mask && m->n < 96) {
+            m->ids[m->n] = id;
+            m->masks[m->n] = mask;
+            m->n++;
+        }
+    }
+    cJSON_Delete(root);
+}
+
+static uint32_t catmap_mask(const catmap_t* m, cJSON* cats) {
+    uint32_t mask = 0;
+    if (!m || !cats) return 0;
+    cJSON* cj = NULL;
+    cJSON_ArrayForEach(cj, cats) {
+        if (!cJSON_IsNumber(cj)) continue;
+        for (int i = 0; i < m->n; i++)
+            if (m->ids[i] == cj->valueint) { mask |= m->masks[i]; break; }
+    }
+    return mask;
+}
+
+/* romsns.com shares its slugs with dlarchive posts and carries the genres
+   dlarchive doesn't have; one small map gives dlarchive games their categories. */
+typedef struct {
+    char slug[120];
+    uint32_t mask;
+} slugcat_t;
+static slugcat_t* g_slugcats = NULL;
+static int g_nslugcats = 0;
+static int g_slugcats_tried = 0;
+
+static void load_romsns_slugcats(void) {
+    if (g_slugcats || g_slugcats_tried) return;
+    g_slugcats_tried = 1;
+    catmap_t cm;
+    catmap_load(ROMSNS_COM, &cm);
+    if (!cm.n) { g_slugcats_tried = 0; return; }
+    int cap = 4096;
+    int n = 0;
+    slugcat_t* arr = calloc((size_t)cap, sizeof *arr);
+    if (!arr) return;
+    for (int page = 1; page <= 80; page++) {
+        char url[512];
+        snprintf(url, sizeof url,
+                 ROMSNS_COM "/wp-json/wp/v2/posts?per_page=100&page=%d&orderby=date&order=desc&_fields=slug,categories", page);
+        char* body = NULL;
+        size_t len = 0;
+        long st = 0;
+        if (curl_get_mem(url, &body, &len, &st, 40, 8 * 1024 * 1024) != 0 || st != 200 || !body) { free(body); break; }
+        cJSON* root = cJSON_ParseWithLength(body, len);
+        free(body);
+        if (!root || !cJSON_IsArray(root)) { cJSON_Delete(root); break; }
+        int nitems = cJSON_GetArraySize(root);
+        cJSON* it = NULL;
+        cJSON_ArrayForEach(it, root) {
+            const char* slug = js(it, "slug");
+            if (!slug || !*slug || n >= cap) continue;
+            uint32_t mask = catmap_mask(&cm, cJSON_GetObjectItemCaseSensitive(it, "categories"));
+            if (!mask) continue;
+            snprintf(arr[n].slug, sizeof arr[n].slug, "%s", slug);
+            arr[n].mask = mask;
+            n++;
+        }
+        cJSON_Delete(root);
+        if (nitems < 100) break;
+        usleep(80000);
+    }
+    if (n > 0) {
+        g_slugcats = arr;
+        g_nslugcats = n;
+        slog("romsns category map: %d posts", n);
+    } else {
+        free(arr);
+    }
+}
+
+static uint32_t slugcat_lookup(const char* slug) {
+    if (!g_slugcats || !slug) return 0;
+    for (int i = 0; i < g_nslugcats; i++)
+        if (!strcmp(g_slugcats[i].slug, slug)) return g_slugcats[i].mask;
+    return 0;
+}
+
 /* Crawl thread */
 static void crawl_page(int page, int* pages_out, int* total_out, int* added_out, int quick) {
+    (void)total_out;
     char url[600];
     snprintf(url, sizeof url,
              ROMSLAB "/wp-json/wp/v2/posts?per_page=100&page=%d&orderby=date&order=desc&_fields=id,slug,link,title,date,featured_media,categories",
@@ -776,6 +1024,112 @@ static void crawl_page(int page, int* pages_out, int* total_out, int* added_out,
     (void)quick;
 }
 
+/* dlarchive.my.id: WP custom post type "roms" with embedded covers. */
+static void crawl_dlarchive_page(int page, int* added_out) {
+    char url[700];
+    snprintf(url, sizeof url,
+             DLARCHIVE "/wp-json/wp/v2/roms?per_page=100&page=%d&orderby=date&order=desc"
+                       "&_fields=id,slug,title,date,featured_media,_links,_embedded&_embed=wp:featuredmedia",
+             page);
+    char* body = NULL;
+    size_t len = 0;
+    long st = 0;
+    *added_out = 0;
+    if (curl_get_mem(url, &body, &len, &st, 40, 32 * 1024 * 1024) != 0 || !body) {
+        snprintf(g_crawl_err, sizeof g_crawl_err, "network error dlarchive page %d", page);
+        free(body);
+        return;
+    }
+    if (st == 400) { free(body); return; }
+    if (st != 200) {
+        snprintf(g_crawl_err, sizeof g_crawl_err, "dlarchive HTTP %ld page %d", st, page);
+        free(body);
+        return;
+    }
+    cJSON* root = cJSON_ParseWithLength(body, len);
+    free(body);
+    if (!root || !cJSON_IsArray(root)) {
+        cJSON_Delete(root);
+        snprintf(g_crawl_err, sizeof g_crawl_err, "bad dlarchive JSON page %d", page);
+        return;
+    }
+    pthread_mutex_lock(&g_cat_lock);
+    cJSON* it = NULL;
+    cJSON_ArrayForEach(it, root) {
+        int pid = ji(it, "id", 0);
+        if (pid <= 0) continue;
+        const char* slug = js(it, "slug");
+        cJSON* tj = cJSON_GetObjectItemCaseSensitive(it, "title");
+        char raw[400];
+        html_unescape(js(tj, "rendered"), raw, sizeof raw);
+        char date[16];
+        snprintf(date, sizeof date, "%.10s", js(it, "date"));
+        int fm = ji(it, "featured_media", 0);
+        char cover[320];
+        embedded_cover(it, cover, sizeof cover);
+        uint32_t mask = slugcat_lookup(slug);
+        int gid = gid_make(SRC_DLARCHIVE, pid);
+        int mid = fm > 0 ? gid_make(SRC_DLARCHIVE, fm) : 0;
+        if (upsert_game_locked(gid, mid, mask, slug, raw, date, cover)) (*added_out)++;
+    }
+    pthread_mutex_unlock(&g_cat_lock);
+    cJSON_Delete(root);
+}
+
+/* nswitchroms.net / romsns.net / romsswitch.com: WP posts with embedded covers
+   and numeric genre categories mapped through catmap_t. */
+static void crawl_wp_games_page(const char* base, int src, int page, const catmap_t* cm, int* added_out) {
+    char url[700];
+    snprintf(url, sizeof url,
+             "%s/wp-json/wp/v2/posts?per_page=100&page=%d&orderby=date&order=desc"
+             "&_fields=id,slug,title,date,featured_media,categories,_links,_embedded&_embed=wp:featuredmedia",
+             base, page);
+    char* body = NULL;
+    size_t len = 0;
+    long st = 0;
+    *added_out = 0;
+    if (curl_get_mem(url, &body, &len, &st, 40, 32 * 1024 * 1024) != 0 || !body) {
+        snprintf(g_crawl_err, sizeof g_crawl_err, "network error %s page %d", src_label(src), page);
+        free(body);
+        return;
+    }
+    if (st == 400) { free(body); return; }
+    if (st != 200) {
+        snprintf(g_crawl_err, sizeof g_crawl_err, "%s HTTP %ld page %d", src_label(src), st, page);
+        free(body);
+        return;
+    }
+    cJSON* root = cJSON_ParseWithLength(body, len);
+    free(body);
+    if (!root || !cJSON_IsArray(root)) {
+        cJSON_Delete(root);
+        snprintf(g_crawl_err, sizeof g_crawl_err, "bad %s JSON page %d", src_label(src), page);
+        return;
+    }
+    pthread_mutex_lock(&g_cat_lock);
+    cJSON* it = NULL;
+    cJSON_ArrayForEach(it, root) {
+        int pid = ji(it, "id", 0);
+        if (pid <= 0) continue;
+        const char* slug = js(it, "slug");
+        cJSON* tj = cJSON_GetObjectItemCaseSensitive(it, "title");
+        char title[230];
+        clean_title_new(js(tj, "rendered"), title, sizeof title);
+        if (!title[0]) continue;
+        char date[16];
+        snprintf(date, sizeof date, "%.10s", js(it, "date"));
+        int fm = ji(it, "featured_media", 0);
+        char cover[320];
+        embedded_cover(it, cover, sizeof cover);
+        uint32_t mask = catmap_mask(cm, cJSON_GetObjectItemCaseSensitive(it, "categories"));
+        int gid = gid_make(src, pid);
+        int mid = fm > 0 ? gid_make(src, fm) : 0;
+        if (upsert_game_locked(gid, mid, mask, slug, title, date, cover)) (*added_out)++;
+    }
+    pthread_mutex_unlock(&g_cat_lock);
+    cJSON_Delete(root);
+}
+
 static void* crawl_thread(void* arg) {
     (void)arg;
     g_crawling = 1;
@@ -786,35 +1140,92 @@ static void* crawl_thread(void* arg) {
     pthread_mutex_unlock(&g_cat_lock);
     int quick = existing > 0;
     slog("crawl start (%s, %d cached)", quick ? "refresh" : "full", existing);
-    int pages = 0, total = 0;
+
     wp_totals_t wt;
     probe_wp_totals(&wt);
-    total = (int)wt.total;
-    pages = total > 0 ? (int)((total + 99) / 100) : (quick ? 3 : 101);
-    if (pages <= 0) pages = quick ? 3 : 101;
-    g_crawl_pages = pages;
-    g_crawl_total = total;
-    int page = 1;
-    int max_pages = quick ? 12 : (pages + 2);
-    for (; page <= max_pages; page++) {
-        int added = 0;
-        int p = pages, t = total;
-        crawl_page(page, &p, &t, &added, quick);
-        if (p > 0 && p <= pages + 5) pages = p;
-        if (t > 0) total = t;
-        g_crawl_page = page;
-        g_crawl_pages = pages ? pages : page;
-        g_crawl_total = total;
-        pthread_mutex_lock(&g_cat_lock);
-        int count = g_ngames;
-        if (page % 5 == 0) save_catalog_locked();
-        pthread_mutex_unlock(&g_cat_lock);
-        slog("crawl page %d/%d: +%d (total %d, %d games)", page, pages, added, total, count);
-        if (g_crawl_err[0]) break;
-        if (page >= pages && !quick) break;
-        if (quick && added < 20) break;
-        if (!quick && added == 0 && page > 1 && page > pages) break;
-        usleep(120000);
+    int rs_total = (int)wt.total;
+    int rs_pages = rs_total > 0 ? (rs_total + 99) / 100 : (quick ? 3 : 101);
+    probe_wp_totals_url(DLARCHIVE "/wp-json/wp/v2/roms?per_page=1&_fields=id", &wt);
+    int dl_total = (int)wt.total;
+    int dl_pages = dl_total > 0 ? (dl_total + 99) / 100 : 0;
+    const char* web_base[3] = {SITE_NSWITCHROMS, SITE_ROMSNS, SITE_ROMSSWITCH};
+    const int web_src[3] = {SRC_NSWITCHROMS, SRC_ROMSNS, SRC_ROMSSWITCH};
+    int web_total[3] = {0, 0, 0};
+    int web_pages[3] = {0, 0, 0};
+    for (int i = 0; i < 3; i++) {
+        char u[300];
+        snprintf(u, sizeof u, "%s/wp-json/wp/v2/posts?per_page=1&_fields=id", web_base[i]);
+        probe_wp_totals_url(u, &wt);
+        web_total[i] = (int)wt.total;
+        web_pages[i] = web_total[i] > 0 ? (web_total[i] + 99) / 100 : 0;
+    }
+    int total_pages = rs_pages + dl_pages + web_pages[0] + web_pages[1] + web_pages[2];
+    if (total_pages <= 0) total_pages = 1;
+    g_crawl_pages = total_pages;
+    g_crawl_total = rs_total + dl_total + web_total[0] + web_total[1] + web_total[2];
+    int step = 0;
+
+    /* romslab: full crawl or quick refresh of the newest posts */
+    {
+        int max_pages = quick ? 12 : (rs_pages + 2);
+        for (int page = 1; page <= max_pages; page++) {
+            int added = 0;
+            int p = rs_pages, t = rs_total;
+            crawl_page(page, &p, &t, &added, quick);
+            if (p > 0 && p <= rs_pages + 5) rs_pages = p;
+            if (t > 0) rs_total = t;
+            step++;
+            g_crawl_page = step;
+            pthread_mutex_lock(&g_cat_lock);
+            int count = g_ngames;
+            if (step % 5 == 0) save_catalog_locked();
+            pthread_mutex_unlock(&g_cat_lock);
+            slog("crawl romslab %d/%d: +%d (total %d, %d games)", page, rs_pages, added, rs_total, count);
+            if (g_crawl_err[0]) break;
+            if (page >= rs_pages && !quick) break;
+            if (quick && added < 20) break;
+            if (!quick && added == 0 && page > 1 && page > rs_pages) break;
+            usleep(100000);
+        }
+    }
+    /* dlarchive: every post carries a Fast Drive id resolved on the console */
+    if (!g_crawl_err[0] && dl_pages > 0) {
+        load_romsns_slugcats();
+        for (int page = 1; page <= dl_pages; page++) {
+            int added = 0;
+            crawl_dlarchive_page(page, &added);
+            step++;
+            g_crawl_page = step;
+            pthread_mutex_lock(&g_cat_lock);
+            int count = g_ngames;
+            if (step % 5 == 0) save_catalog_locked();
+            pthread_mutex_unlock(&g_cat_lock);
+            slog("crawl dlarchive %d/%d: +%d (%d games)", page, dl_pages, added, count);
+            if (g_crawl_err[0]) break;
+            if (quick && added < 20) break;
+            if (page > dl_pages + 2) break;
+            usleep(100000);
+        }
+    }
+    /* nswitchroms.net / romsns.net / romsswitch.com */
+    for (int s = 0; s < 3 && !g_crawl_err[0]; s++) {
+        if (web_pages[s] <= 0) continue;
+        catmap_t cm;
+        catmap_load(web_base[s], &cm);
+        for (int page = 1; page <= web_pages[s]; page++) {
+            int added = 0;
+            crawl_wp_games_page(web_base[s], web_src[s], page, &cm, &added);
+            step++;
+            g_crawl_page = step;
+            pthread_mutex_lock(&g_cat_lock);
+            int count = g_ngames;
+            if (step % 5 == 0) save_catalog_locked();
+            pthread_mutex_unlock(&g_cat_lock);
+            slog("crawl %s %d/%d: +%d (%d games)", src_label(web_src[s]), page, web_pages[s], added, count);
+            if (g_crawl_err[0]) break;
+            if (quick && added < 20) break;
+            usleep(100000);
+        }
     }
     pthread_mutex_lock(&g_cat_lock);
     save_catalog_locked();
@@ -897,6 +1308,16 @@ static int find_cover_url(int media_id, char* out, size_t cap) {
     return found;
 }
 
+/* Percent-encode bytes that are not safe in a URL path (spaces, non-ASCII). */
+static void url_encode_path(const char* in, char* out, size_t cap) {
+    size_t n = 0;
+    for (const unsigned char* p = (const unsigned char*)in; *p && n + 4 < cap; p++) {
+        if (*p <= 0x20 || *p >= 0x7f) n += (size_t)snprintf(out + n, cap - n, "%%%02X", *p);
+        else out[n++] = (char)*p;
+    }
+    out[n] = 0;
+}
+
 static int fetch_cover_to_cache(int media_id, char* err, size_t errcap) {
     char path[512];
     snprintf(path, sizeof path, "%s/%d.img", COVERS_DIR, media_id);
@@ -907,10 +1328,12 @@ static int fetch_cover_to_cache(int media_id, char* err, size_t errcap) {
         snprintf(err, errcap, "unknown cover %d", media_id);
         return -1;
     }
+    char enc_url[1024];
+    url_encode_path(url, enc_url, sizeof enc_url);
     char* data = NULL;
     size_t len = 0;
     long status = 0;
-    if (curl_get_mem(url, &data, &len, &status, 25, 6 * 1024 * 1024) != 0 || status != 200 || !data || len < 100) {
+    if (curl_get_mem(enc_url, &data, &len, &status, 25, 6 * 1024 * 1024) != 0 || status != 200 || !data || len < 100) {
         snprintf(err, errcap, "cover fetch failed (HTTP %ld)", status);
         free(data);
         return -1;
@@ -964,6 +1387,8 @@ static const char* host_classify(const char* url, char* host, size_t hostcap) {
     if (colon) *colon = 0;
     if (strstr(low, "datanodes.to")) return "datanodes";
     if (strstr(low, "filekeeper.net")) return "filekeeper";
+    if (strstr(low, "dlarchive.my.id")) return "dlarchive";
+    if (strstr(low, "berkasdrive.com")) return "direct";
     if (strstr(low, "vikingfile.") || strstr(low, "vik1ngf1le.") || strstr(low, "vik1ngfile.")) return "vikingfile";
     if (strstr(low, "akirabox.")) return "akirabox";
     if (strstr(low, "gofile.io")) return "gofile";
@@ -1010,7 +1435,8 @@ static int host_console_ok(const char* hc) {
     /* 1Fichier is deliberately excluded: its free downloads enforce a
        per-IP cooldown of tens of minutes that cannot be resolved on
        the console. */
-    return hc && (!strcmp(hc, "filekeeper") || !strcmp(hc, "pixeldrain") || !strcmp(hc, "direct"));
+    return hc && (!strcmp(hc, "filekeeper") || !strcmp(hc, "pixeldrain") || !strcmp(hc, "dlarchive") ||
+                  !strcmp(hc, "direct"));
 }
 
 static cJSON* parse_post_options(const char* html) {
@@ -1103,6 +1529,88 @@ static cJSON* parse_post_options(const char* html) {
     return arr;
 }
 
+/* dlarchive post content: one .roms-card per file, each with a
+   <div class="roms-sub">Title NSP : (size)</div> line and a Fast Drive anchor
+   https://drive.dlarchive.my.id/dl/?id=<id> that resolves through the
+   dlarchive API on the console. */
+static cJSON* parse_dlarchive_options(const char* html) {
+    cJSON* arr = cJSON_CreateArray();
+    char (*seen)[64] = calloc(24, 64);
+    int nseen = 0;
+    if (!seen) return arr;
+    const char* p = html;
+    /* anchors appear as both /dl/?id=<id> and /dl?id=<id> depending on age */
+    while ((p = strstr(p, "dlarchive.my.id/dl")) != NULL && nseen < 24) {
+        const char* idp = strstr(p, "id=");
+        if (!idp || idp - p > 24) { p += strlen("dlarchive.my.id/dl"); continue; }
+        idp += 3;
+        char id[64];
+        size_t n = 0;
+        while (idp[n] && (isalnum((unsigned char)idp[n]) || idp[n] == '-' || idp[n] == '_') && n + 1 < sizeof id) {
+            id[n] = idp[n];
+            n++;
+        }
+        id[n] = 0;
+        if (n < 4) { p = idp; continue; }
+        int dup = 0;
+        for (int i = 0; i < nseen; i++)
+            if (!strcmp(seen[i], id)) { dup = 1; break; }
+        if (dup) { p = idp; continue; }
+        snprintf(seen[nseen++], sizeof seen[0], "%s", id);
+        char label[240] = {0};
+        const char* win = p - (size_t)((p - html) > 2200 ? 2200 : (p - html));
+        const char* ls = NULL;
+        const char* q = win;
+        while ((q = strstr(q, "roms-sub")) != NULL && q < p) { ls = q; q++; }
+        if (ls) {
+            const char* gt = strchr(ls, '>');
+            const char* de = strstr(ls, "</div>");
+            if (gt && de && gt < de) {
+                char raw[240];
+                text_of_range(gt + 1, (size_t)(de - gt - 1), raw, sizeof raw);
+                html_unescape(raw, label, sizeof label);
+                /* collapse whitespace */
+                size_t o = 0, sp = 0;
+                for (char* lp = label; *lp && o + 1 < sizeof label; lp++) {
+                    if (*lp == ' ' || *lp == '\t' || *lp == '\n' || *lp == '\r') {
+                        if (!sp && o) label[o++] = ' ';
+                        sp = 1;
+                    } else {
+                        label[o++] = *lp;
+                        sp = 0;
+                    }
+                }
+                while (o > 0 && label[o - 1] == ' ') o--;
+                label[o] = 0;
+            }
+        }
+        if (!label[0]) snprintf(label, sizeof label, "Download");
+        char low[260];
+        snprintf(low, sizeof low, "%s", label);
+        for (char* t = low; *t; t++) *t = (char)tolower((unsigned char)*t);
+        const char* kind = "game";
+        if (strstr(low, "dlc") || strstr(low, "add-on") || strstr(low, "addon")) kind = "dlc";
+        else if (strstr(low, "update") || strstr(low, "patch") || strstr(low, " v1.") || strstr(low, " v2.") ||
+                 strstr(low, " v3.") || strstr(low, " v4.") || strstr(low, " v5.") || strstr(low, " v6.") ||
+                 strstr(low, " v7.") || strstr(low, " v8.") || strstr(low, " v9."))
+            kind = "update";
+        char url[200];
+        snprintf(url, sizeof url, "https://drive.dlarchive.my.id/dl/?id=%s", id);
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "url", url);
+        cJSON_AddStringToObject(o, "label", label);
+        cJSON_AddStringToObject(o, "host", "dlarchive");
+        cJSON_AddStringToObject(o, "hostName", "dlarchive.my.id");
+        cJSON_AddStringToObject(o, "kind", kind);
+        cJSON_AddBoolToObject(o, "mirror", 0);
+        cJSON_AddStringToObject(o, "filename", "");
+        cJSON_AddItemToArray(arr, o);
+        p = idp;
+    }
+    free(seen);
+    return arr;
+}
+
 static int attr_in_tag(const char* tag, size_t taglen, const char* attr, char* out, size_t cap) {
     out[0] = 0;
     size_t al = strlen(attr);
@@ -1176,13 +1684,15 @@ static void write_detail_cache(const char* cache_path, const char* out) {
     }
 }
 
-/* ---- romslab post detail ---- */
-static char* build_romslab_detail_json(int wp_id, int refresh, int* status_out, vcurl_t* vc) {
+/* ---- game detail (all sources) ---- */
+static char* build_game_detail_ex(int gid, int refresh, int* status_out, vcurl_t* vc) {
+    int src = gid_src(gid);
+    int post = gid_post(gid);
     char meta_title[230] = {0}, meta_slug[170] = {0}, meta_date[16] = {0}, meta_fmt[24] = {0}, meta_cover[320] = {0};
-    int media_id = 0;
+    int media_id = 0, found = 0;
     {
         pthread_mutex_lock(&g_cat_lock);
-        game_t* g = find_game_locked(wp_id);
+        game_t* g = find_game_locked(gid);
         if (g) {
             snprintf(meta_title, sizeof meta_title, "%s", g->title);
             snprintf(meta_slug, sizeof meta_slug, "%s", g->slug);
@@ -1190,49 +1700,74 @@ static char* build_romslab_detail_json(int wp_id, int refresh, int* status_out, 
             snprintf(meta_fmt, sizeof meta_fmt, "%s", g->formats);
             snprintf(meta_cover, sizeof meta_cover, "%s", g->cover);
             media_id = g->media_id;
+            found = 1;
         }
         pthread_mutex_unlock(&g_cat_lock);
     }
-    if (!media_id) { *status_out = 404; return NULL; }
+    if (!found) { *status_out = 404; return NULL; }
     char cache_path[512];
-    snprintf(cache_path, sizeof cache_path, POSTS_DIR "/%d.json", wp_id);
+    snprintf(cache_path, sizeof cache_path, POSTS_DIR "/%d.json", gid);
     if (!refresh) {
         char* cached = read_detail_cache(cache_path);
         if (cached) { *status_out = 200; return cached; }
     }
-    char post_url[400];
-    snprintf(post_url, sizeof post_url, ROMSLAB "/%s/", meta_slug);
-    char* html = NULL;
-    size_t hlen = 0;
-    long hstatus = 0;
-    if (vcurl_get(vc, post_url, &html, &hlen, &hstatus, 30) != 0 || hstatus != 200 || !html) {
-        slog("detail: post fetch failed for %d (%ld)", wp_id, hstatus);
+    cJSON* opts = NULL;
+    if (src == SRC_ROMSLAB) {
+        char post_url[400];
+        snprintf(post_url, sizeof post_url, ROMSLAB "/%s/", meta_slug);
+        char* html = NULL;
+        size_t hlen = 0;
+        long hstatus = 0;
+        if (vcurl_get(vc, post_url, &html, &hlen, &hstatus, 30) != 0 || hstatus != 200 || !html) {
+            slog("detail: post fetch failed for %d (%ld)", gid, hstatus);
+            free(html);
+            *status_out = 502;
+            return NULL;
+        }
+        opts = parse_post_options(html);
         free(html);
-        *status_out = 502;
-        return NULL;
+    } else {
+        /* the newer sources expose their post body through the WP REST API */
+        char api_url[640];
+        snprintf(api_url, sizeof api_url,
+                 "%s/wp-json/wp/v2/%s/%d?_fields=id,slug,title,date,featured_media,categories,content", src_site(src),
+                 src == SRC_DLARCHIVE ? "roms" : "posts", post);
+        char* body = NULL;
+        size_t blen = 0;
+        long bst = 0;
+        if (vcurl_get(vc, api_url, &body, &blen, &bst, 30) != 0 || bst != 200 || !body) {
+            slog("detail: %s api fetch failed for %d (%ld)", src_label(src), gid, bst);
+            free(body);
+            *status_out = 502;
+            return NULL;
+        }
+        cJSON* pj = cJSON_ParseWithLength(body, blen);
+        free(body);
+        const char* content = pj ? js(cJSON_GetObjectItemCaseSensitive(pj, "content"), "rendered") : "";
+        if (content && *content) {
+            if (src == SRC_DLARCHIVE) opts = parse_dlarchive_options(content);
+            else opts = parse_post_options(content);
+        }
+        cJSON_Delete(pj);
     }
+    if (!opts) opts = cJSON_CreateArray();
     cJSON* root = cJSON_CreateObject();
-    cJSON_AddNumberToObject(root, "id", wp_id);
+    cJSON_AddNumberToObject(root, "id", gid);
     cJSON_AddNumberToObject(root, "media", media_id);
     cJSON_AddStringToObject(root, "title", meta_title);
     cJSON_AddStringToObject(root, "slug", meta_slug);
     cJSON_AddStringToObject(root, "date", meta_date);
     cJSON_AddStringToObject(root, "formats", meta_fmt);
     cJSON_AddStringToObject(root, "cover", meta_cover);
-    cJSON_AddBoolToObject(root, "installed", is_installed(wp_id));
+    cJSON_AddStringToObject(root, "source", src_label(src));
+    cJSON_AddBoolToObject(root, "installed", is_installed(gid));
     cJSON_AddNumberToObject(root, "cacheV", atoi(DETAIL_CACHE_V));
-    cJSON* opts = parse_post_options(html);
     cJSON_AddItemToObject(root, "options", opts);
-    free(html);
     char* out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (out) write_detail_cache(cache_path, out);
     *status_out = 200;
     return out;
-}
-
-static char* build_game_detail_ex(int wp_id, int refresh, int* status_out, vcurl_t* vc) {
-    return build_romslab_detail_json(wp_id, refresh, status_out, vc);
 }
 
 static char* build_game_detail_json(int wp_id, int refresh, int* status_out) {
@@ -1610,6 +2145,58 @@ static int resolve_pixeldrain(const char* share_url, volatile int* cancel, char*
     return 0;
 }
 
+/* ---- dlarchive: drive id -> JSON API -> direct berkasdrive URL ----
+ * The drive page is JS-only; the same JSON call it makes (files_api.php
+ * action=file-url) answers over plain HTTP with a direct Range-capable URL. */
+static int resolve_dlarchive(const char* share_url, volatile int* cancel, char* out_url, size_t outcap,
+                             char* err, size_t errcap) {
+    (void)cancel;
+    out_url[0] = 0;
+    const char* p = strstr(share_url, "id=");
+    if (!p) {
+        snprintf(err, errcap, "bad dlarchive link");
+        return -1;
+    }
+    p += 3;
+    char id[64];
+    size_t n = 0;
+    while (p[n] && (isalnum((unsigned char)p[n]) || p[n] == '-' || p[n] == '_') && n + 1 < sizeof id) {
+        id[n] = p[n];
+        n++;
+    }
+    id[n] = 0;
+    if (n < 4) {
+        snprintf(err, errcap, "bad dlarchive link");
+        return -1;
+    }
+    char api[320];
+    snprintf(api, sizeof api, DLARCHIVE_API "?action=file-url&id=%s", id);
+    char* body = NULL;
+    size_t blen = 0;
+    long st = 0;
+    if (curl_get_mem(api, &body, &blen, &st, 30, 256 * 1024) != 0 || st != 200 || !body) {
+        snprintf(err, errcap, "dlarchive api: HTTP %ld", st);
+        free(body);
+        return -1;
+    }
+    cJSON* root = cJSON_ParseWithLength(body, blen);
+    free(body);
+    const char* url = root ? js(root, "url") : "";
+    if (!root || !url || !*url) {
+        snprintf(err, errcap, "dlarchive gave no direct link");
+        cJSON_Delete(root);
+        return -1;
+    }
+    if (strncmp(url, "http", 4) != 0) {
+        snprintf(err, errcap, "dlarchive gave a bad link");
+        cJSON_Delete(root);
+        return -1;
+    }
+    snprintf(out_url, outcap, "%s", url);
+    cJSON_Delete(root);
+    return 0;
+}
+
 /* ---- download with libcurl ---- */
 
 typedef struct {
@@ -1920,6 +2507,7 @@ static void* job_thread(void* arg) {
                  ends_ci(j->option_url, ".nsz") || ends_ci(j->option_url, ".nup");
     int is_fk = !strcmp(j->host, "filekeeper") || contains_ci(j->option_url, "filekeeper.net");
     int is_px = !strcmp(j->host, "pixeldrain") || contains_ci(j->option_url, "pixeldrain.com");
+    int is_dla = !strcmp(j->host, "dlarchive") || contains_ci(j->option_url, "dlarchive.my.id");
 
     if (is_fk) {
         pthread_mutex_lock(&g_jobs_lock);
@@ -1960,6 +2548,30 @@ static void* job_thread(void* arg) {
             return NULL;
         }
         slog("job %d: pixeldrain link resolved: %.140s", job_id, direct_url);
+        pthread_mutex_lock(&g_jobs_lock);
+        snprintf(j->direct_url, sizeof j->direct_url, "%s", direct_url);
+        j->state = JS_DOWNLOADING;
+        j->total = 0;
+        j->got = 0;
+        snprintf(j->message, sizeof j->message, "Downloading...");
+        j->dialog_opened = 0;
+        pthread_mutex_unlock(&g_jobs_lock);
+    } else if (is_dla) {
+        pthread_mutex_lock(&g_jobs_lock);
+        j->state = JS_BROWSER;
+        j->browser_url[0] = 0;
+        snprintf(j->message, sizeof j->message, "Resolving the dlarchive link automatically...");
+        j->dialog_opened = 0;
+        pthread_mutex_unlock(&g_jobs_lock);
+        char direct_url[2048] = {0};
+        char rerr[300] = {0};
+        int rr = resolve_dlarchive(j->option_url, &j->cancel, direct_url, sizeof direct_url, rerr, sizeof rerr);
+        if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
+        if (rr != 0 || !direct_url[0]) {
+            job_fail(j, rerr[0] ? rerr : "could not resolve the dlarchive link");
+            return NULL;
+        }
+        slog("job %d: dlarchive link resolved: %.140s", job_id, direct_url);
         pthread_mutex_lock(&g_jobs_lock);
         snprintf(j->direct_url, sizeof j->direct_url, "%s", direct_url);
         j->state = JS_DOWNLOADING;
@@ -2343,6 +2955,7 @@ static void handle_api(int fd, const char* method, const char* path, const char*
             cJSON_AddStringToObject(it, "title", g->title);
             cJSON_AddStringToObject(it, "date", g->date);
             cJSON_AddStringToObject(it, "fmt", g->formats);
+            cJSON_AddStringToObject(it, "src", src_label(gid_src(g->wp_id)));
             cJSON_AddBoolToObject(it, "ready", g->installed != 0);
             cJSON_AddItemToArray(items, it);
         }
