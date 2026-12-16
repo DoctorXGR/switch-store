@@ -35,7 +35,7 @@
 #include "browser_dialog.h"
 #include "audio.h"
 
-#define APP_VERSION "2.9.7"
+#define APP_VERSION "2.9.8"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is
@@ -44,6 +44,9 @@
 #define SERVICE_ELF_APP "/app0/switchd.elf"
 #define SERVICE_ELF_1 "/data/homebrew/PPSA99422/switchd.elf"
 #define SERVICE_ELF_2 "/data/switchstore/switchd.elf"
+/* Prefer the updater.elf that came with the downloaded release: the installed
+   package's own updater.elf is the previous version's code. */
+#define UPDATER_ELF_STAGE "/data/switchstore/update/stage/PPSA99422/updater.elf"
 #define UPDATER_ELF_APP "/app0/updater.elf"
 #define UPDATER_ELF_1 "/data/homebrew/PPSA99422/updater.elf"
 #define UPDATER_ELF_2 "/data/switchstore/updater.elf"
@@ -285,6 +288,7 @@ typedef struct {
     detail_t d;
     int detail_pending;
     int detail_need;
+    int detail_need_refresh; /* the queued detail request should bypass the cache */
     int detail_id;
 
     /* active download job */
@@ -326,7 +330,9 @@ typedef struct {
     char upd_state[24], upd_version[64], upd_msg[200];
     int busy_jobs;
     unsigned int upd_apply_last;
+    unsigned int upd_apply_at; /* ticks when the updater payload was sent */
     int upd_apply_sent;
+    unsigned int upd_install_at; /* ticks of the last install POST (rate limit) */
 
     /* self-update prompt: release notes + explicit user confirmation */
     char upd_notes[UPD_NOTES_MAX];
@@ -377,6 +383,7 @@ static job_t* g_jobpoll_job = NULL;
 static job_t* g_diag_job = NULL;
 static int g_diag_ready_sent = 0;
 static int g_diag_error_sent = 0;
+static char g_last_crawl_err_logged[200] = ""; /* avoid logging the same crawl error every poll */
 static volatile int g_running = 1;
 static int g_catalog_shown = -1; /* total reported by the last loaded catalogue page */
 
@@ -771,7 +778,7 @@ static int thread_main(void* arg) {
             j->ok = 1;
         }
     } else if (j->kind == J_DETAIL) {
-        snprintf(url, sizeof url, "%s/api/game/%d", SERVICE_BASE, j->a);
+        snprintf(url, sizeof url, "%s/api/game/%d%s", SERVICE_BASE, j->a, j->b ? "?refresh=1" : "");
         if (http_request("GET", url, NULL, NULL, &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
         else if (r.status != 200 || !r.body) { snprintf(j->err, sizeof j->err, "HTTP %d", r.status); http_resp_free(&r); }
         else {
@@ -973,9 +980,9 @@ static int thread_main(void* arg) {
         }
     } else if (j->kind == J_APPLY_UPD) {
         char e[240] = {0};
-        const char* paths[3] = {UPDATER_ELF_APP, UPDATER_ELF_1, UPDATER_ELF_2};
+        const char* paths[4] = {UPDATER_ELF_STAGE, UPDATER_ELF_APP, UPDATER_ELF_1, UPDATER_ELF_2};
         int rc = -1;
-        for (int i = 0; i < 3 && rc != 0; i++) {
+        for (int i = 0; i < 4 && rc != 0; i++) {
             struct stat st;
             if (stat(paths[i], &st) != 0 || st.st_size < 1000) continue;
             rc = stream_file_to_loader(paths[i], e, sizeof e);
@@ -1015,6 +1022,13 @@ static int thread_main(void* arg) {
                 if (root) {
                     ok = jbool(jget(root, "ok"), ok);
                     if (!ok) snprintf(j->err, sizeof j->err, "%s", jstr(jget(root, "error"), "service refused the update install"));
+                    /* the install response also carries the fresh update snapshot */
+                    snprintf(j->s_upd_state, sizeof j->s_upd_state, "%s", jstr(jget(root, "state"), ""));
+                    snprintf(j->s_upd_version, sizeof j->s_upd_version, "%s", jstr(jget(root, "version"), ""));
+                    snprintf(j->s_upd_msg, sizeof j->s_upd_msg, "%s", jstr(jget(root, "message"), ""));
+                    snprintf(j->s_upd_notes, sizeof j->s_upd_notes, "%s", jstr(jget(root, "notes"), ""));
+                    j->s_upd_got = jnum(jget(root, "got"), 0);
+                    j->s_upd_total = jnum(jget(root, "total"), 0);
                     json_free(root);
                 }
             }
@@ -1297,17 +1311,29 @@ static void request_cover(int media) {
     if (!start_job_slot(&g_cover_job, j)) app.cover_pending_media = 0;
 }
 
-static void request_detail(int wp_id) {
+static void request_detail_ex(int wp_id, int refresh) {
     if (wp_id <= 0) return;
-    if (g_job || app.detail_pending) { app.detail_need = wp_id; return; }
+    if (g_job || app.detail_pending) {
+        app.detail_need = wp_id;
+        app.detail_need_refresh = refresh;
+        return;
+    }
     job_t* j = calloc(1, sizeof(job_t));
     if (!j) return;
     j->kind = J_DETAIL;
     j->a = wp_id;
+    j->b = refresh;
     app.detail_pending = wp_id;
     app.detail_need = 0;
-    if (!start_job(j)) { app.detail_pending = 0; app.detail_need = wp_id; }
+    app.detail_need_refresh = 0;
+    if (!start_job(j)) {
+        app.detail_pending = 0;
+        app.detail_need = wp_id;
+        app.detail_need_refresh = refresh;
+    }
 }
+
+static void request_detail(int wp_id) { request_detail_ex(wp_id, 0); }
 
 /* A failed start must never be silent: the detail screen only drew d->err
    when there were no options, so a rejected/timed-out POST looked like
@@ -1508,6 +1534,7 @@ static void request_update_install(void) {
     if (!j) return;
     j->kind = J_UPD_INSTALL;
     app.upd_install_pending = 1;
+    app.upd_install_at = SDL_GetTicks();
     if (!start_job(j)) app.upd_install_pending = 0;
 }
 
@@ -1784,7 +1811,14 @@ static void consume_job(job_t* j) {
                 app.total_bytes = j->s_total;
                 app.free_known = 1;
             }
-            if (j->s_cerr[0]) logmsg("crawl error: %s", j->s_cerr);
+            if (j->s_cerr[0]) {
+                if (strcmp(g_last_crawl_err_logged, j->s_cerr) != 0) {
+                    snprintf(g_last_crawl_err_logged, sizeof g_last_crawl_err_logged, "%s", j->s_cerr);
+                    logmsg("crawl error: %s", j->s_cerr);
+                }
+            } else {
+                g_last_crawl_err_logged[0] = 0;
+            }
             /* An app update replaces the package on disk, but an elfldr-spawned
                switchd keeps running until it is told to stop, so a fresh app
                could still be talking to the previous service version (and its
@@ -1909,7 +1943,10 @@ static void consume_job(job_t* j) {
         if (app.cover_pending_media == j->a) app.cover_pending_media = 0;
     } else if (j->kind == J_DETAIL) {
         app.detail_pending = 0;
-        if (app.detail_need == j->a) app.detail_need = 0;
+        if (app.detail_need == j->a) {
+            app.detail_need = 0;
+            app.detail_need_refresh = 0;
+        }
         if (j->a == app.detail_id) {
             if (j->ok) {
                 app.d = j->detail;
@@ -2088,6 +2125,7 @@ static void consume_job(job_t* j) {
     } else if (j->kind == J_APPLY_UPD) {
         if (j->ok) {
             app.upd_apply_sent = 1;
+            app.upd_apply_at = SDL_GetTicks();
             logmsg("update: updater sent to elfldr from %s - the app will restart", j->s1);
         } else {
             app.upd_consent = 0;
@@ -2114,7 +2152,20 @@ static void consume_job(job_t* j) {
         app.upd_install_pending = 0;
         if (j->ok) {
             app.upd_install_sent = 1;
+            app.upd_install_at = SDL_GetTicks();
             logmsg("update: install requested for %s", app.upd_prompt_version);
+            if (j->s_upd_state[0])
+                apply_update_status(j->s_upd_state, j->s_upd_version, j->s_upd_msg, j->s_upd_notes,
+                                    j->s_upd_got, j->s_upd_total);
+            else if (!strcmp(app.upd_state, "available") || !strcmp(app.upd_state, "checking") ||
+                     !app.upd_state[0]) {
+                /* the service accepted the request; treat it as downloading until
+                   /api/status reports the real state, so the app does not send
+                   the install POST again on every loop iteration */
+                snprintf(app.upd_state, sizeof app.upd_state, "downloading");
+                snprintf(app.upd_msg, sizeof app.upd_msg, "Downloading update");
+                snprintf(app.upd_version, sizeof app.upd_version, "%s", app.upd_prompt_version);
+            }
         } else {
             app.upd_consent = 0;
             app.upd_install_sent = 0;
@@ -3363,7 +3414,11 @@ static void draw_update_prompt(void) {
     ui_text(F_H1, ix, py + 64, title, C_TEXT);
 
     char sub[260];
-    if (app.upd_apply_sent)
+    unsigned int apply_age = (app.upd_apply_sent && app.upd_apply_at)
+                                 ? (unsigned int)(SDL_GetTicks() - app.upd_apply_at) : 0;
+    if (app.upd_apply_sent && apply_age > 15000u)
+        snprintf(sub, sizeof sub, "Update files are installed  ·  if Switch Store didn't restart, close it and open it again");
+    else if (app.upd_apply_sent)
         snprintf(sub, sizeof sub, "%s is installing  ·  Switch Store will restart in a moment", vtag);
     else if (ready)
         snprintf(sub, sizeof sub, "%s is downloaded  ·  waiting for active downloads to finish, then installing", vtag);
@@ -3409,7 +3464,8 @@ static void draw_update_prompt(void) {
             fmt_bytes(app.upd_total, b, sizeof b);
             snprintf(line, sizeof line, "%s / %s  ·  %d%%", a, b, pct);
         } else if (app.upd_apply_sent) {
-            snprintf(line, sizeof line, "Launching the updater…");
+            snprintf(line, sizeof line, "%s", apply_age > 15000u ? "Close and reopen Switch Store to finish"
+                                                                  : "Launching the updater…");
         } else if (ready) {
             snprintf(line, sizeof line, "Ready to install — waiting for downloads to finish");
         } else if (!strcmp(state, "extracting")) {
@@ -3833,7 +3889,15 @@ static void handle_detail_input(void) {
         }
         if (app.job_state[0] && !job_terminal(app.job_state)) return;
         if (app.d.nopts == 0) {
-            if (!app.detail_pending) request_detail(app.detail_id);
+            /* Retry bypasses the service's detail cache: otherwise a cached
+               0-option answer (transient source failure at first open) is
+               served forever and the screen never recovers. */
+            if (!app.detail_pending) {
+                request_detail_ex(app.detail_id, 1);
+            } else {
+                app.detail_need = app.detail_id;
+                app.detail_need_refresh = 1;
+            }
             return;
         }
         if (app.opt_sel < 0 || app.opt_sel >= app.d.nopts) return;
@@ -3998,7 +4062,7 @@ static void update_download_flow(void) {
 }
 
 static void update_cover_prefetch(void) {
-    if (!app.online || g_cover_job || app.cover_pending_media || job_active_now()) return;
+    if (!app.online || g_cover_job || app.cover_pending_media || job_active_now() || app.upd_apply_sent) return;
     if (app.screen == SCR_DETAIL) {
         if (app.d.media > 0 && !cover_find(app.d.media) && !cover_is_bad(app.d.media)) {
             request_cover(app.d.media);
@@ -4150,7 +4214,7 @@ int main(void) {
            keep retrying while a check is failing so a flaky boot-time network
            / a busy service check can never leave the app silent about a new
            release ---- */
-        if (app.online && !g_job && !app.svc_restart_pending) {
+        if (app.online && !g_job && !app.svc_restart_pending && !app.upd_apply_sent) {
             int due = 0;
             if (!app.upd_check_sent) due = 1;
             else if (!strcmp(app.upd_state, "error") && app.upd_retry_at &&
@@ -4187,19 +4251,22 @@ int main(void) {
             g_diag_ready_sent = 1;
             request_diag_upload("app-ready");
         }
-        /* if the service is down, push the bundled service to elfldr */
+        /* if the service is down, push the bundled service to elfldr.
+           While the updater payload is being applied the service is supposed
+           to be down (the updater shuts it down) - starting it again here
+           raced the update and wiped the staged release on old builds. */
         if (!g_job && app.online == 0 && app.status_fails >= 1 && !app.force_inproc &&
-            !app.inproc_started && !app.inproc_tried &&
+            !app.inproc_started && !app.inproc_tried && !app.upd_apply_sent &&
             (app.last_svc_try == 0 || now - app.last_svc_try > 6000)) {
             request_start_service();
         }
         /* diagnostics hook: /data/switchstore.conf "inproc=1" runs the bundled
            service in-process instead of using elfldr */
-        if (app.force_inproc && !app.inproc_tried) try_start_inproc_service();
+        if (app.force_inproc && !app.inproc_tried && !app.upd_apply_sent) try_start_inproc_service();
         /* the loader took the payload but no service came up: fall back to the
            in-process copy (only when /data is writable from the sandbox) */
         if (!g_job && app.online == 0 && !app.inproc_tried && app.svc_sent_ms &&
-            (unsigned int)(now - app.svc_sent_ms) > 10000) {
+            !app.upd_apply_sent && (unsigned int)(now - app.svc_sent_ms) > 10000) {
             try_start_inproc_service();
         }
 
@@ -4211,8 +4278,10 @@ int main(void) {
         }
         if (app.detail_need && app.screen == SCR_DETAIL && !app.detail_pending && !g_job) {
             int want = app.detail_need;
+            int wrefresh = app.detail_need_refresh;
             app.detail_need = 0;
-            request_detail(want);
+            app.detail_need_refresh = 0;
+            request_detail_ex(want, wrefresh);
         }
 
         /* ---- catalogue loading ---- */
@@ -4267,12 +4336,16 @@ int main(void) {
 
         /* ---- user accepted the update: ask the service to download + stage it.
            If the state returns to "available" after the request (e.g. the POST
-           landed while a periodic check was running) ask again. ---- */
+           landed while a periodic check was running) ask again - but at most
+           once every 2.5 s, never on every loop iteration. The successful
+           response switches the local state to "downloading", which also stops
+           the old every-frame "install requested" flood in the app log. ---- */
         if (app.online && app.upd_consent && app.upd_prompt_mode == 1 &&
             !app.upd_install_pending && !g_job &&
             (!app.upd_install_sent || !strcmp(app.upd_state, "available")) &&
             strcmp(app.upd_state, "ready") != 0 &&
-            strcmp(app.upd_state, "downloading") != 0 && strcmp(app.upd_state, "extracting") != 0) {
+            strcmp(app.upd_state, "downloading") != 0 && strcmp(app.upd_state, "extracting") != 0 &&
+            (app.upd_install_at == 0 || (unsigned int)(now - app.upd_install_at) >= 2500u)) {
             request_update_install();
         }
 

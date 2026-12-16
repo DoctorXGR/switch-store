@@ -4,10 +4,11 @@
 // unpacks only PPSA99422/ into /data/switchstore/update/stage/PPSA99422. The
 // SDL app then streams this payload to the console's ELF loader (port 9021)
 // and the updater:
-//   1. stops the running switchd service (POST /api/shutdown)
-//   2. kills the running Switch Store title (PPSA99422)
+//   1. stops the running switchd service (POST /api/shutdown) and waits for it
+//   2. closes the running Switch Store title (PPSA99422)
 //   3. copies the staged PPSA99422/ tree over /data/homebrew/PPSA99422
-//   4. records the applied release tag and relaunches PPSA99422.
+//   4. records the applied release tag and relaunches PPSA99422 (retrying the
+//      launch until the system accepts it)
 //
 // Build: prospero-clang -O2 updater.c -lSceUserService -lSceSystemService -lSceSysmodule -lSceNet -o updater.elf
 #define _GNU_SOURCE
@@ -32,7 +33,10 @@
 #define LOG_FILE UPDATE_DIR "/updater.log"
 #define PKG_DEST "/data/homebrew/PPSA99422"
 #define SVC_PORT 34279
+#define TITLE_ID "PPSA99422"
 
+int sceLncUtilInitialize(void);
+int sceLncUtilGetAppId(const char* titleId);
 int sceLncUtilLaunchApp(const char* titleId, const char** argv, void* param);
 int sceLncUtilSetAppFocus(unsigned int appId, int focus);
 int sceLncUtilKillApp(unsigned int appId);
@@ -157,6 +161,22 @@ static int copy_tree(const char* src_dir, const char* dst_dir, int* copied, int*
     return 0;
 }
 
+static int service_answers(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    struct timeval tv = {1, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(SVC_PORT);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int rc = connect(fd, (struct sockaddr*)&sa, sizeof sa);
+    close(fd);
+    return rc == 0;
+}
+
 static void shutdown_service(void) {
     for (int attempt = 0; attempt < 3; attempt++) {
         int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -185,48 +205,97 @@ static void shutdown_service(void) {
     ulog("switchd shutdown request failed (continuing)");
 }
 
-static void kill_title(void) {
-    for (unsigned n = 16; n > 0; n--) {
-        unsigned id = 0xau + 0x2000u * (n - 1);
-        if ((unsigned)sceLncUtilKillApp(id) == 0) {
-            char msg[80];
-            snprintf(msg, sizeof msg, "killed running app 0x%x", id);
-            ulog(msg);
-            return;
-        }
+static void wait_service_down(void) {
+    for (int i = 0; i < 50; i++) {
+        if (!service_answers()) return;
+        usleep(100000);
     }
-    ulog("no running app to kill");
+    ulog("switchd still listening after shutdown request (continuing)");
 }
 
-static void launch_title(void) {
+static int app_running_id(void) {
+    int id = sceLncUtilGetAppId(TITLE_ID);
+    return id >= 0 ? id : -1;
+}
+
+/* Close the running Switch Store title. Prefers the exact app id reported by
+   sceLncUtilGetAppId; falls back to probing the launcher's app id slots
+   (0xa + 0x2000*n) when the console does not answer GetAppId. A stopped app
+   is essential: a surviving old instance would relaunch the OLD switchd and
+   relaunching the title would fail with ALREADY_RUNNING (0x8094000c). */
+static void kill_title(void) {
+    int killed = 0;
+    int id = app_running_id();
+    if (id >= 0) {
+        unsigned rc = (unsigned)sceLncUtilKillApp((unsigned)id);
+        char msg[96];
+        snprintf(msg, sizeof msg, "kill app 0x%x rc=0x%x", id, rc);
+        ulog(msg);
+        for (int i = 0; i < 60; i++) {
+            if (app_running_id() < 0) {
+                ulog("app stopped");
+                return;
+            }
+            usleep(100000);
+        }
+        killed = 1;
+    }
+    for (unsigned n = 16; n > 0; n--) {
+        unsigned cand = 0xau + 0x2000u * (n - 1);
+        if ((int)cand == id) continue;
+        if ((unsigned)sceLncUtilKillApp(cand) == 0) {
+            char msg[96];
+            snprintf(msg, sizeof msg, "killed app 0x%x", cand);
+            ulog(msg);
+            killed = 1;
+        }
+    }
+    if (killed) {
+        for (int i = 0; i < 50 && app_running_id() >= 0; i++) usleep(100000);
+    } else if (id < 0) {
+        ulog("no running app to kill");
+    }
+}
+
+static int launch_title(void) {
     sceUserServiceInitialize(0);
     int uid = -1;
     sceUserServiceGetForegroundUser(&uid);
-    lnc_nat_t p;
-    memset(&p, 0, sizeof p);
-    p.size = sizeof p;
-    p.user_id = uid;
-    unsigned rc = (unsigned)sceLncUtilLaunchApp("PPSA99422", 0, &p);
-    if (rc == 0x8094000cu) {
-        kill_title();
-        sleep(2);
-        rc = (unsigned)sceLncUtilLaunchApp("PPSA99422", 0, &p);
-    }
-    if (rc < 0x80000000u) {
-        sceLncUtilSetAppFocus(rc, 0);
-        char msg[80];
-        snprintf(msg, sizeof msg, "relaunched PPSA99422 rc=0x%x", rc);
+    for (int attempt = 1; attempt <= 10; attempt++) {
+        lnc_nat_t p;
+        memset(&p, 0, sizeof p);
+        p.size = sizeof p;
+        p.user_id = uid;
+        unsigned rc = (unsigned)sceLncUtilLaunchApp(TITLE_ID, 0, &p);
+        if (rc < 0x80000000u) {
+            sceLncUtilSetAppFocus(rc, 0);
+            char msg[80];
+            snprintf(msg, sizeof msg, "relaunched PPSA99422 rc=0x%x", rc);
+            ulog(msg);
+            return 1;
+        }
+        char msg[96];
+        snprintf(msg, sizeof msg, "relaunch attempt %d failed rc=0x%x", attempt, rc);
         ulog(msg);
-    } else {
-        char msg[80];
-        snprintf(msg, sizeof msg, "relaunch PPSA99422 failed rc=0x%x", rc);
-        ulog(msg);
+        if (rc == 0x80940031u) break; /* title not installed: retrying cannot help */
+        if (attempt < 10) {
+            if (rc == 0x8094000cu || rc == 0x80940010u) kill_title();
+            sleep(2);
+        }
     }
+    ulog("relaunch PPSA99422 failed");
+    return 0;
 }
 
 int main(void) {
     mkdir_p("/data/switchstore");
     mkdir_p(UPDATE_DIR);
+    {
+        int irc = sceLncUtilInitialize();
+        char msg[64];
+        snprintf(msg, sizeof msg, "lnc init rc=0x%x", (unsigned)irc);
+        ulog(msg);
+    }
     char tag[80];
     if (read_small(STAGE_READY, tag, sizeof tag) != 0) {
         ulog("no staged update (stage/ready missing)");
@@ -247,8 +316,10 @@ int main(void) {
         return 1;
     }
 
-    /* Stop the old service first, then the running title, then swap files. */
+    /* Stop the old service first, wait for the port to close, close the title,
+       then swap files. */
     shutdown_service();
+    wait_service_down();
     kill_title();
     sleep(2);
 
@@ -268,6 +339,9 @@ int main(void) {
     }
 
     sleep(1);
-    launch_title();
-    return failed ? 1 : 0;
+    /* Anything that restarted while we copied must not race the relaunch. */
+    kill_title();
+    sleep(1);
+    int launched = launch_title();
+    return (failed || !launched) ? 1 : 0;
 }

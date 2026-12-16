@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.9.7-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.9.8-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99422-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -46,6 +46,37 @@ pages and files you ask it to, on your own network.
 
 ## Native PS5 app (`native/`)
 
+> **v2.9.8 - crawl, verifier and auto-update reliability fixes for every console.**
+> Built from the diagnostic reports of user consoles running 2.9.7:
+> - **Crawl no longer self-destructs.** A crawl that finished with even one
+>   failed page or a failed source probe used to delete its crawl marker, so
+>   every app launch re-crawled all 100+ pages. On slower connections that
+>   crawl failed again and the catalogue stayed partial (454 or 1514 games
+>   instead of ~3900). Now only the failed pages are retried, then remembered
+>   in `crawl.pending` for the next start; the marker is never deleted.
+> - **Failed probes no longer drop sources.** When a source probe times out
+>   the crawl walks that source page by page (a full 100-item page queues the
+>   next), so no source disappears from a fresh catalogue. Probes are 10 s and
+>   the romslab pages start fetching immediately while category maps load.
+> - **Category maps cached on disk** (`slugcats.tsv`, `catmap_*.tsv`): a
+>   refresh after boot finishes in a few seconds instead of 20-40 s.
+> - **Detail-fetch stampede stopped.** Games whose post page timed out were
+>   re-requested on every verifier cycle; they now cool down (10 min -> 6 h)
+>   and at most two verifier workers fetch romslab post pages at once.
+> - **Update check no longer reports an older feed as latest.** Stale Atom /
+>   API / releases-page tags (< running version) are skipped for the next
+>   source and the result is reported as up to date with the running version.
+> - **Auto-update hardened.** The install request is sent once (the old build
+>   spammed it every frame), update downloads retry up to 3 times and pause
+>   crawl/verify traffic while running, the staged package is no longer
+>   discarded by a lingering old service, the app prefers the `updater.elf`
+>   from the downloaded release, and the updater now finds the running title
+>   through `sceLncUtilGetAppId`, waits for it to close and retries relaunch.
+> - **Diagnostics upload rate-limit persists across restarts** (one report per
+>   20 min, 3 min for errors), so every app launch no longer uploads a report.
+> - **Detail Retry actually retries** (`/api/game/<id>?refresh=1`), and the
+>   app's repeated `crawl error` log line is deduplicated.
+>
 > **v2.9.7 — stuck loading pages fixed, smaller API pages, automatic
 > diagnostics upload.** If you still see **v2.4.0 / 0 games**: that is the old
 > `PPSA99420` Switch Store folder. Copy `PPSA99422/` to `/data/homebrew/` and

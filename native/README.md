@@ -17,6 +17,75 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.9.8 changes
+
+- **Crawl marker / retry redesign (the "pages stuck / empty / partial store" loop).**
+  - A crawl round that finished with a failed page or a failed source probe used
+    to `unlink(CRAWL_MARKER)` and loop over the *whole* crawl; the next app
+    launch (every launch restarts `switchd`) then did another full crawl, so on
+    slow connections the catalogue never finished. The marker is now written
+    with a timestamp and never deleted once the catalogue has games; only the
+    failed pages are retried (2 rounds), then persisted in `crawl.pending` and
+    merged into the next start as single-page repairs.
+  - A complete crawl within the last 120 s is skipped (`crawl skipped:
+    refreshed Ns ago`).
+  - `g_crawl_err` is cleared on success/crawl start and the app logs each
+    distinct crawl error once.
+  - Probes are 10 s, run in parallel, and a failed probe no longer drops the
+    source: it is marked dynamic and the worker walks pages 1,2,3... while
+    pages come back full (100 items). Pages 1.. are queued as soon as probes
+    answer and the workers start *before* the category maps load, so romslab
+    fetching overlaps the 10-12 s `load_romsns_slugcats()`.
+  - `slugcats.tsv` and `catmap_<site>.tsv` are cached in `DATA_ROOT` (24 h
+    freshness, stale cache on network failure), dropping a warm refresh from
+    ~26 s to ~4 s on the host test.
+  - `CRAWL_JOBS_MAX` 600 -> 900; dynamic page growth capped at 160 (romslab) /
+    120 pages per other kind.
+- **Detail-fetch stampede control.**
+  - Per-game failure cache (`DETAIL_FAIL_MAX` 512): a page fetch that times out
+    cools down 10 min -> 30 min -> 2 h -> 6 h for the background verifier
+    (on-demand user opens still go through). Successful fetches clear it.
+  - The verifier allows at most 2 concurrent romslab post-page fetches
+    (`rsdetail_try_acquire`), other workers keep verifying batch sources; 60 ms
+    pacing after a successful detail fetch.
+  - The verifier picks pending games only when their cooldown expired, so the
+    same newest handful no longer starves verification of older games.
+- **Update check stale-tag guard.** A feed (API / Atom / releases page) that
+  returns a tag older than `SVC_VERSION` no longer ends the check: the next
+  source is tried, and if every source is stale the result is
+  `uptodate <SVC_VERSION>` instead of `latest is v<old>, running v<new>`.
+- **Auto-update flow.**
+  - The install download retries up to 3 times (4 s apart), sets state
+    `downloading`/"Retrying update download"; `g_upd_downloading` pauses crawl
+    workers and verifier threads while the release is downloaded/extracted.
+  - `applied_tag == ready_tag` while the service is still older no longer
+    cleans the stage or discards the release: the stage stays for the new
+    app/service, which cleans it on its first start (`ready_tag <= SVC_VERSION`).
+- **Diagnostics persistence.** `diag-last.txt` is now read back before deciding
+  to upload: 20 min cooldown for boot/periodic/done reports, 3 min for
+  `*-error` / `crawl-empty` / `crawl-incomplete`. The app log no longer
+  repeats the same `crawl error` line on every status poll.
+- **App (`main.c`).**
+  - `POST /api/update/install` is sent once: the response snapshot is parsed,
+    `J_UPD_INSTALL` switches the local state to `downloading` and a 2.5 s
+    throttle guards retries when the state returns to `available` (was: one
+    request per frame -> "update: install requested" flood in every report).
+  - During `upd_apply_sent` the app no longer auto-starts the service (the old
+    app restarted the old switchd while the updater was swapping files, which
+    made the old service discard the release) and after 15 s the overlay tells
+    the user to reopen the app if it didn't restart.
+  - `J_APPLY_UPD` prefers the staged `updater.elf` from the downloaded release
+    (`/data/switchstore/update/stage/PPSA99422/updater.elf`) over `/app0`.
+  - Detail retry sends `?refresh=1`, so a cached 0-option answer no longer
+    sticks on "No console-downloadable links" forever.
+- **Updater (`updater.c`).** Uses `sceLncUtilInitialize` +
+  `sceLncUtilGetAppId("PPSA99422")` to kill the *actual* running title instance
+  (fallback: probe all `0xa + 0x2000*n` slots), waits for the app to disappear
+  and for port 34279 to close before copying, kills anything that respawned
+  after the copy, then relaunches with up to 10 attempts (kill + 2 s between
+  tries on `0x8094000c`/`0x80940010`).
+- Version bumped to **2.9.8** (`contentVersion` `02.009.008`).
+
 ## v2.9.7 changes
 
 - **Stuck loading pages / empty store fixes.**
