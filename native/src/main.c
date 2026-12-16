@@ -35,7 +35,7 @@
 #include "browser_dialog.h"
 #include "audio.h"
 
-#define APP_VERSION "2.9.4"
+#define APP_VERSION "2.9.5"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is
@@ -339,6 +339,9 @@ typedef struct {
     unsigned char upd_line_head[UPD_LINES_MAX];
     char upd_action_err[200];
     int upd_consent, upd_install_sent, upd_install_pending, upd_install_seen_active;
+    unsigned int upd_check_at; /* SDL ticks when the last update check was requested */
+    unsigned int upd_retry_at; /* when to retry a failed update check (0 = not scheduled) */
+    int upd_check_retries;
 
     /* downloads window (all service jobs) */
     dl_item_t dl[12];
@@ -976,6 +979,20 @@ static int thread_main(void* arg) {
         else {
             j->ok = r.status == 200;
             if (!j->ok) snprintf(j->err, sizeof j->err, "update check HTTP %d", r.status);
+            else if (r.body) {
+                /* the check response is a full update status snapshot: use it
+                   right away instead of waiting for the next /api/status poll */
+                jval* root = json_parse(r.body);
+                if (root) {
+                    snprintf(j->s_upd_state, sizeof j->s_upd_state, "%s", jstr(jget(root, "state"), ""));
+                    snprintf(j->s_upd_version, sizeof j->s_upd_version, "%s", jstr(jget(root, "version"), ""));
+                    snprintf(j->s_upd_msg, sizeof j->s_upd_msg, "%s", jstr(jget(root, "message"), ""));
+                    snprintf(j->s_upd_notes, sizeof j->s_upd_notes, "%s", jstr(jget(root, "notes"), ""));
+                    j->s_upd_got = jnum(jget(root, "got"), 0);
+                    j->s_upd_total = jnum(jget(root, "total"), 0);
+                    json_free(root);
+                }
+            }
             http_resp_free(&r);
         }
     } else if (j->kind == J_UPD_INSTALL) {
@@ -1607,6 +1624,93 @@ static void show_brief_error(const char* msg) {
     if (msg && *msg) logmsg("ui: %s", msg);
 }
 
+/* Version compare for update announcements ("v2.9.5", "2.9.5", ...). */
+static int upd_parse_ver(const char* s, int v[3]) {
+    v[0] = v[1] = v[2] = 0;
+    if (!s) return 0;
+    while (*s && !isdigit((unsigned char)*s)) s++;
+    if (!*s) return 0;
+    return sscanf(s, "%d.%d.%d", &v[0], &v[1], &v[2]) >= 1;
+}
+
+static int upd_ver_cmp(const char* a, const char* b) {
+    int va[3] = {0, 0, 0}, vb[3] = {0, 0, 0};
+    upd_parse_ver(a, va);
+    upd_parse_ver(b, vb);
+    for (int i = 0; i < 3; i++)
+        if (va[i] != vb[i]) return va[i] < vb[i] ? -1 : 1;
+    return 0;
+}
+
+/* Retry delay for a failing update check: 15 s, 30 s, 60 s, 120 s, 240 s. */
+static unsigned int upd_retry_delay(int retries) {
+    unsigned int d = 15000u << (retries > 4 ? 4 : (retries > 0 ? retries - 1 : 0));
+    return d > 240000u ? 240000u : d;
+}
+
+/* Fold an update snapshot (from /api/status or POST /api/update/check) into
+   the app state: opens the self-update prompt for any announced release that
+   is newer than this app build, once per version. */
+static void apply_update_status(const char* state, const char* version, const char* msg, const char* notes,
+                                double got, double total) {
+    snprintf(app.upd_state, sizeof app.upd_state, "%s", state ? state : "");
+    snprintf(app.upd_version, sizeof app.upd_version, "%s", version ? version : "");
+    snprintf(app.upd_msg, sizeof app.upd_msg, "%s", msg ? msg : "");
+    app.upd_got = got;
+    app.upd_total = total;
+    if (notes && notes[0]) snprintf(app.upd_notes, sizeof app.upd_notes, "%s", notes);
+
+    unsigned int now = SDL_GetTicks();
+    int is_error = !strcmp(app.upd_state, "error");
+    if (is_error) {
+        if (!app.upd_retry_at) app.upd_retry_at = now + upd_retry_delay(app.upd_check_retries);
+    } else {
+        app.upd_retry_at = 0;
+        if (strcmp(app.upd_state, "checking") != 0) app.upd_check_retries = 0;
+    }
+
+    if (app.upd_consent && (!strcmp(app.upd_state, "downloading") ||
+                            !strcmp(app.upd_state, "extracting") ||
+                            !strcmp(app.upd_state, "ready")))
+        app.upd_install_seen_active = 1;
+    /* an install the user confirmed failed -> show the prompt again with the reason */
+    if (app.upd_consent && is_error &&
+        (app.upd_install_sent || app.upd_install_seen_active)) {
+        app.upd_consent = 0;
+        app.upd_install_sent = 0;
+        app.upd_install_seen_active = 0;
+        app.upd_prompt_mode = 0;
+        app.upd_prompt_open = 1;
+        snprintf(app.upd_action_err, sizeof app.upd_action_err, "%s",
+                 app.upd_msg[0] ? app.upd_msg : "Update failed");
+        logmsg("update: install failed: %s", app.upd_action_err);
+    }
+
+    /* Only ask for a version that is newer than this app build: a stale
+       console service from the previous version would otherwise announce the
+       update we are already running. */
+    int newer = app.upd_version[0] && upd_ver_cmp(app.upd_version, APP_VERSION) > 0;
+    if ((!strcmp(app.upd_state, "available") || !strcmp(app.upd_state, "ready")) &&
+        newer && strcmp(app.upd_version, app.upd_dismissed_version) != 0 &&
+        !app.upd_prompt_open && !app.upd_consent) {
+        snprintf(app.upd_prompt_version, sizeof app.upd_prompt_version, "%s", app.upd_version);
+        app.upd_prompt_mode = 0;
+        app.upd_prompt_open = 1;
+        app.upd_action_err[0] = 0;
+        app.upd_install_seen_active = 0;
+        upd_build_lines();
+        logmsg("update: prompt shown for %s (%s) notes=%d lines", app.upd_version, app.upd_state,
+               app.upd_nlines);
+    } else if ((!strcmp(app.upd_state, "available") || !strcmp(app.upd_state, "ready")) &&
+               app.upd_version[0] && !newer) {
+        static char last_ignored[64];
+        if (strcmp(last_ignored, app.upd_version) != 0) {
+            snprintf(last_ignored, sizeof last_ignored, "%s", app.upd_version);
+            logmsg("update: ignoring %s (app is already %s)", app.upd_version, APP_VERSION);
+        }
+    }
+}
+
 static void consume_job(job_t* j) {
     if (j->kind == J_STATUS) {
         if (j->ok) {
@@ -1628,43 +1732,8 @@ static void consume_job(job_t* j) {
             app.catalog_total = j->s_cattotal;
             snprintf(app.crawl_err, sizeof app.crawl_err, "%s", j->s_cerr);
             app.busy_jobs = j->s_busy_jobs;
-            snprintf(app.upd_state, sizeof app.upd_state, "%s", j->s_upd_state);
-            snprintf(app.upd_version, sizeof app.upd_version, "%s", j->s_upd_version);
-            snprintf(app.upd_msg, sizeof app.upd_msg, "%s", j->s_upd_msg);
-            app.upd_got = j->s_upd_got;
-            app.upd_total = j->s_upd_total;
-            if (j->s_upd_notes[0]) snprintf(app.upd_notes, sizeof app.upd_notes, "%s", j->s_upd_notes);
-
-            if (app.upd_consent && (!strcmp(app.upd_state, "downloading") ||
-                                    !strcmp(app.upd_state, "extracting") ||
-                                    !strcmp(app.upd_state, "ready")))
-                app.upd_install_seen_active = 1;
-            /* an install the user confirmed failed -> show the prompt again with the reason */
-            if (app.upd_consent && !strcmp(app.upd_state, "error") &&
-                (app.upd_install_sent || app.upd_install_seen_active)) {
-                app.upd_consent = 0;
-                app.upd_install_sent = 0;
-                app.upd_install_seen_active = 0;
-                app.upd_prompt_mode = 0;
-                app.upd_prompt_open = 1;
-                snprintf(app.upd_action_err, sizeof app.upd_action_err, "%s",
-                         app.upd_msg[0] ? app.upd_msg : "Update failed");
-                logmsg("update: install failed: %s", app.upd_action_err);
-            }
-
-            /* a newer release is announced (or already staged): ask the user once per version */
-            if ((!strcmp(app.upd_state, "available") || !strcmp(app.upd_state, "ready")) &&
-                app.upd_version[0] && strcmp(app.upd_version, app.upd_dismissed_version) != 0 &&
-                !app.upd_prompt_open && !app.upd_consent) {
-                snprintf(app.upd_prompt_version, sizeof app.upd_prompt_version, "%s", app.upd_version);
-                app.upd_prompt_mode = 0;
-                app.upd_prompt_open = 1;
-                app.upd_action_err[0] = 0;
-                app.upd_install_seen_active = 0;
-                upd_build_lines();
-                logmsg("update: prompt shown for %s (%s) notes=%d lines", app.upd_version, app.upd_state,
-                       app.upd_nlines);
-            }
+            apply_update_status(j->s_upd_state, j->s_upd_version, j->s_upd_msg, j->s_upd_notes,
+                                j->s_upd_got, j->s_upd_total);
             /* New games became playable (verification / crawl added games):
                refresh sidebar counts and the grid quickly so they show up as
                the console verifies them instead of after a long wait. */
@@ -1975,8 +2044,16 @@ static void consume_job(job_t* j) {
             logmsg("update: could not start updater: %s", j->err);
         }
     } else if (j->kind == J_UPD_CHECK) {
-        if (j->ok) logmsg("update: check requested");
-        else logmsg("update: check request failed: %s", j->err);
+        if (j->ok) {
+            logmsg("update: check requested (%s%s%s)", j->s_upd_state[0] ? j->s_upd_state : "no state",
+                   j->s_upd_version[0] ? " " : "", j->s_upd_version);
+            if (j->s_upd_state[0])
+                apply_update_status(j->s_upd_state, j->s_upd_version, j->s_upd_msg, j->s_upd_notes,
+                                    j->s_upd_got, j->s_upd_total);
+        } else {
+            logmsg("update: check request failed: %s", j->err);
+            if (!app.upd_retry_at) app.upd_retry_at = SDL_GetTicks() + upd_retry_delay(app.upd_check_retries);
+        }
     } else if (j->kind == J_UPD_INSTALL) {
         app.upd_install_pending = 0;
         if (j->ok) {
@@ -3967,9 +4044,29 @@ int main(void) {
             request_start_service();
         }
 
-        /* ---- check GitHub once as soon as the service is online (on app open) ---- */
-        if (app.online && !app.upd_check_sent && !g_job && !app.svc_restart_pending) {
-            if (request_update_check()) app.upd_check_sent = 1;
+        /* ---- check GitHub as soon as the service is online (on app open), and
+           keep retrying while a check is failing so a flaky boot-time network
+           / a busy service check can never leave the app silent about a new
+           release ---- */
+        if (app.online && !g_job && !app.svc_restart_pending) {
+            int due = 0;
+            if (!app.upd_check_sent) due = 1;
+            else if (!strcmp(app.upd_state, "error") && app.upd_retry_at &&
+                     (int)(now - app.upd_retry_at) >= 0) due = 1;
+            else if (!strcmp(app.upd_state, "checking") && app.upd_check_at &&
+                     (unsigned int)(now - app.upd_check_at) > 120000u) due = 1;
+            if (due && request_update_check()) {
+                app.upd_check_sent = 1;
+                app.upd_check_at = now;
+                if (!strcmp(app.upd_state, "error")) {
+                    if (app.upd_check_retries < 5) app.upd_check_retries++;
+                    unsigned int delay = upd_retry_delay(app.upd_check_retries);
+                    app.upd_retry_at = now + delay;
+                    logmsg("update: retrying the update check in %us", delay / 1000u);
+                } else {
+                    app.upd_retry_at = 0;
+                }
+            }
         }
 
         /* ---- service heartbeat + auto start ---- */

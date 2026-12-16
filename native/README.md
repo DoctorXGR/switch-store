@@ -17,6 +17,31 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.9.5 changes
+
+- **Self-update check no longer depends on one GitHub endpoint.** The release
+  check (`update_check_run`) tries the API (`releases/latest` JSON) first and
+  falls back to the Atom feed (`releases.atom`: tag + release notes) and then
+  the GitHub releases page (`releases/latest` redirect → tag) when the API is
+  rate-limited, blocked or unreachable. The asset URL comes from
+  `releases/expanded_assets/<tag>` or the deterministic
+  `SwitchStore-PPSA99422-<tag>.zip` path. Each source logs its failure reason.
+- **A failed check never hides an announced release.** `update_fail_soft()`
+  keeps `updateState=available/ready` when a background re-check fails, and the
+  periodic loop retries failing checks at 15 s → 30/60/120/240 s instead of
+  sleeping 15 minutes.
+- **The app retries the check.** `POST /api/update/check` is no longer sent only
+  once when the service comes online: while `updateState` is `error` (flaky
+  boot DNS, rate limit, a check that was busy when the app asked) the app
+  retries with 15 s → 240 s backoff; a stuck `checking` state is re-requested
+  after 120 s. The check response is parsed as an update snapshot too.
+- **Version guard.** The prompt only opens when the announced version is newer
+  than the app's own `APP_VERSION`; a stale console service from the previous
+  release can no longer announce the update the app is already running.
+- `update.conf` accepts `api=off` / `atom=off` / `web=off` to exercise each
+  source, plus `api=<url>` (HTTP or `file://`) for a test feed.
+- Version bumped to **2.9.5** (`contentVersion` `02.009.005`).
+
 ## v2.9.4 changes
 
 - **Cross / "press X to download and nothing happens" fixed.** A Cross press on

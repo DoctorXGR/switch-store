@@ -35,7 +35,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.4"
+#define SVC_VERSION "2.9.5"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -3748,28 +3748,39 @@ static int update_progress_cb(void* u, curl_off_t dltotal, curl_off_t dlnow, cur
     return 0;
 }
 
-/* GET the release JSON with GitHub API headers (separate from the catalogue
-   client's browser Accept header). */
-static int update_http_get(const char* url, char** out, size_t* outlen, long* status, size_t maxbytes) {
+/* GET a URL into a fresh response buffer. accept is a full Accept header line
+   (or NULL). final_url receives the effective URL after redirects, err gets a
+   human-readable transport failure reason. Used by the release check only. */
+static int update_http_get(const char* url, const char* accept, const char* ua, char** out, size_t* outlen,
+                           long* status, size_t maxbytes, char* final_url, size_t final_cap, char* err,
+                           size_t errcap) {
     *out = NULL;
     if (outlen) *outlen = 0;
     if (status) *status = 0;
+    if (final_url && final_cap) final_url[0] = 0;
+    if (err && errcap) err[0] = 0;
     CURL* c = curl_new();
-    if (!c) return -1;
+    if (!c) {
+        if (err && errcap) snprintf(err, errcap, "curl init failed");
+        return -1;
+    }
     struct curl_blob blob = {(void*)orbit_ca_pem, orbit_ca_pem_len, CURL_BLOB_COPY};
     curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &blob);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "SwitchStore-Updater/1.0");
+    curl_easy_setopt(c, CURLOPT_USERAGENT, (ua && *ua) ? ua : UA_CHROME);
     struct curl_slist* hdr = NULL;
-    hdr = curl_slist_append(hdr, "Accept: application/vnd.github+json");
-    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+    if (accept && *accept) hdr = curl_slist_append(hdr, accept);
+    if (hdr) curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(c, CURLOPT_TIMEOUT, 25L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 20L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 8L);
     curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 6L);
+    char ebuf[CURL_ERROR_SIZE];
+    ebuf[0] = 0;
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, ebuf);
     membuf_t m;
     memset(&m, 0, sizeof m);
     m.max = maxbytes ? maxbytes : 2 * 1024 * 1024;
@@ -3777,6 +3788,7 @@ static int update_http_get(const char* url, char** out, size_t* outlen, long* st
     if (!m.data) {
         curl_slist_free_all(hdr);
         curl_dispose(c);
+        if (err && errcap) snprintf(err, errcap, "out of memory");
         return -1;
     }
     m.cap = 16384;
@@ -3787,11 +3799,17 @@ static int update_http_get(const char* url, char** out, size_t* outlen, long* st
     CURLcode rc = curl_easy_perform(c);
     long st = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
+    char* eff = NULL;
+    curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &eff);
+    if (final_url && final_cap) snprintf(final_url, final_cap, "%s", eff ? eff : "");
     curl_slist_free_all(hdr);
     curl_dispose(c);
     if (status) *status = st;
     if (rc != CURLE_OK) {
+        if (err && errcap)
+            snprintf(err, errcap, "%s%s%s", curl_easy_strerror(rc), ebuf[0] ? " - " : "", ebuf);
         free(m.data);
+        if (outlen) *outlen = 0;
         return -1;
     }
     *out = m.data;
@@ -3835,8 +3853,187 @@ static int update_download(const char* url, const char* path, long* out_status) 
     return rc == CURLE_OK ? 0 : -1;
 }
 
+#define UPDATE_WEB_URL "https://github.com/DoctorXGR/switch-store/releases/latest"
+#define UPDATE_ATOM_URL "https://github.com/DoctorXGR/switch-store/releases.atom"
+#define UPDATE_EXPANDED_URL "https://github.com/DoctorXGR/switch-store/releases/expanded_assets/%s"
+#define UPDATE_RELEASE_BASE "https://github.com/DoctorXGR/switch-store/releases/download"
+#define UPDATE_ASSET_PREFIX "SwitchStore-PPSA99422-"
+
+/* A usable response: HTTP 200, or a successful non-HTTP fetch (file:// test
+   feed in update.conf, where the status code stays 0 while the body arrives). */
+static int update_resp_ok(long status, const char* body, size_t blen) {
+    if (!body || blen == 0) return 0;
+    return status == 200 || status == 0;
+}
+
+static void update_unescape_html(const char* in, size_t n, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    size_t o = 0;
+    for (size_t i = 0; i < n && o + 1 < cap;) {
+        if (in[i] == '&') {
+            if (i + 4 <= n && !strncmp(in + i, "&lt;", 4)) { out[o++] = '<'; i += 4; continue; }
+            if (i + 4 <= n && !strncmp(in + i, "&gt;", 4)) { out[o++] = '>'; i += 4; continue; }
+            if (i + 6 <= n && !strncmp(in + i, "&quot;", 6)) { out[o++] = '"'; i += 6; continue; }
+            if (i + 5 <= n && !strncmp(in + i, "&#39;", 5)) { out[o++] = '\''; i += 5; continue; }
+            if (i + 6 <= n && !strncmp(in + i, "&apos;", 6)) { out[o++] = '\''; i += 6; continue; }
+            if (i + 5 <= n && !strncmp(in + i, "&amp;", 5)) { out[o++] = '&'; i += 5; continue; }
+            if (i + 6 <= n && !strncmp(in + i, "&nbsp;", 6)) { out[o++] = ' '; i += 6; continue; }
+        }
+        out[o++] = in[i++];
+    }
+    out[o] = 0;
+}
+
+/* Flatten the tiny HTML subset GitHub puts in release notes into plain text
+   lines the app's notes renderer can wrap. */
+static void update_html_to_text(const char* html, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    size_t o = 0;
+    int last_nl = 1;
+    for (const char* p = html; *p && o + 2 < cap;) {
+        if (*p == '<') {
+            const char* e = strchr(p, '>');
+            if (!e) break;
+            if (!strncasecmp(p, "<h", 2) || !strncasecmp(p, "<li", 3) || !strncasecmp(p, "<p", 2) ||
+                !strncasecmp(p, "<br", 3) || !strncasecmp(p, "</ul", 4) || !strncasecmp(p, "</h", 3) ||
+                !strncasecmp(p, "</p", 3) || !strncasecmp(p, "</li", 4)) {
+                if (!last_nl && o + 1 < cap) { out[o++] = '\n'; last_nl = 1; }
+            }
+            p = e + 1;
+            continue;
+        }
+        char c = *p++;
+        if (c == '\r') continue;
+        if (c == '\n' || c == '\t') c = ' ';
+        out[o++] = c;
+        last_nl = (c == '\n');
+    }
+    while (o > 0 && (out[o - 1] == '\n' || out[o - 1] == ' ')) o--;
+    out[o] = 0;
+}
+
+/* First entry of releases.atom: <entry>…/releases/tag/vX.Y.Z…<content>notes */
+static int update_parse_atom(const char* body, char* tag, size_t tagcap, char* notes, size_t notescap) {
+    tag[0] = 0;
+    if (notes && notescap) notes[0] = 0;
+    if (!body) return 0;
+    const char* e = strstr(body, "<entry>");
+    if (!e) return 0;
+    const char* ee = strstr(e, "</entry>");
+    const char* end = ee ? ee : body + strlen(body);
+    const char* tp = strstr(e, "/releases/tag/");
+    if (tp && tp < end) {
+        tp += 14;
+        size_t n = 0;
+        while (tp[n] && tp[n] != '"' && tp[n] != '<' && tp[n] != '?' && tp[n] != '#' && tp[n] != '/' &&
+               n + 1 < tagcap) {
+            tag[n] = tp[n];
+            n++;
+        }
+        tag[n] = 0;
+    }
+    if (!tag[0]) return 0;
+    if (notes && notescap > 1) {
+        const char* c = strstr(e, "<content");
+        if (c && c < end) {
+            const char* gt = strchr(c, '>');
+            const char* ce = strstr(c, "</content>");
+            if (gt && ce && ce <= end && ce > gt) {
+                size_t clen = (size_t)(ce - (gt + 1));
+                char* raw = (char*)malloc(clen + 1);
+                if (raw) {
+                    memcpy(raw, gt + 1, clen);
+                    raw[clen] = 0;
+                    char* unesc = (char*)malloc(clen + 1);
+                    if (unesc) {
+                        update_unescape_html(raw, clen, unesc, clen + 1);
+                        update_html_to_text(unesc, notes, notescap);
+                        free(unesc);
+                    }
+                    free(raw);
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+/* Build the asset URL from the release's expanded-assets HTML fragment; if
+   GitHub does not serve it, fall back to the deterministic release asset name. */
+static void update_resolve_asset(const char* tag, char* name, size_t namecap, char* url, size_t urlcap) {
+    name[0] = 0;
+    url[0] = 0;
+    char page[700];
+    snprintf(page, sizeof page, UPDATE_EXPANDED_URL, tag);
+    char* body = NULL;
+    size_t blen = 0;
+    long st = 0;
+    char eff[512] = "", err[200] = "";
+    if (update_http_get(page, "Accept: text/html,application/xhtml+xml", UA_CHROME, &body, &blen, &st,
+                        2 * 1024 * 1024, eff, sizeof eff, err, sizeof err) == 0 &&
+        update_resp_ok(st, body, blen)) {
+        char first_name[200] = "", first_url[600] = "";
+        const char* q = body;
+        while ((q = strstr(q, "href=\"")) != NULL) {
+            q += 6;
+            const char* e = strchr(q, '"');
+            if (!e) break;
+            size_t len = (size_t)(e - q);
+            const char* dl = strstr(q, "releases/download/");
+            if (len > 20 && len < 500 && dl && dl < e) {
+                char href[600];
+                snprintf(href, sizeof href, "%.*s", (int)len, q);
+                if (ends_ci(href, ".zip")) {
+                    const char* slash = strrchr(href, '/');
+                    const char* nm = slash ? slash + 1 : href;
+                    char full[700];
+                    if (href[0] == '/') snprintf(full, sizeof full, "https://github.com%s", href);
+                    else snprintf(full, sizeof full, "%s", href);
+                    if (!first_url[0]) {
+                        snprintf(first_name, sizeof first_name, "%s", nm);
+                        snprintf(first_url, sizeof first_url, "%s", full);
+                    }
+                    if (strstr(nm, "PPSA99422")) {
+                        snprintf(name, namecap, "%s", nm);
+                        snprintf(url, urlcap, "%s", full);
+                        break;
+                    }
+                }
+            }
+            q = e + 1;
+        }
+        if (!url[0] && first_url[0]) {
+            snprintf(name, namecap, "%s", first_name);
+            snprintf(url, urlcap, "%s", first_url);
+        }
+    }
+    free(body);
+    if (!url[0]) {
+        snprintf(name, namecap, UPDATE_ASSET_PREFIX "%s.zip", tag);
+        snprintf(url, urlcap, UPDATE_RELEASE_BASE "/%s/" UPDATE_ASSET_PREFIX "%s.zip", tag, tag);
+        slog("update: asset list unavailable, using %s", url);
+    }
+}
+
+/* A failed re-check must not wipe a release that is already announced (the
+   prompt may be on screen); only a check that has nothing to show reports
+   an error state. */
+static void update_fail_soft(const char* detail, const char* user_msg) {
+    pthread_mutex_lock(&g_upd_lock);
+    int keep = (!strcmp(g_upd_state, "available") || !strcmp(g_upd_state, "ready"));
+    char cur[64];
+    snprintf(cur, sizeof cur, "%s", g_upd_version);
+    pthread_mutex_unlock(&g_upd_lock);
+    if (keep) {
+        slog("update: re-check failed (%s) - keeping %s announced", detail, cur);
+        return;
+    }
+    slog("update: check failed (%s)", detail);
+    update_set_state("error", "", user_msg ? user_msg : "Update check failed");
+}
+
 static int update_check_run(void) {
-    if (__sync_lock_test_and_set(&g_upd_running, 1)) return -1;
+    if (__sync_lock_test_and_set(&g_upd_running, 1)) return -2;
     mkdir_p(DATA_ROOT);
     mkdir_p(UPDATE_DIR);
     mkdir_p(UPDATE_DIR "/stage");
@@ -3868,9 +4065,16 @@ static int update_check_run(void) {
         }
     }
 
-    update_set_state("checking", NULL, "Checking for updates");
-    char api[400];
+    pthread_mutex_lock(&g_upd_lock);
+    int announced = (!strcmp(g_upd_state, "available") || !strcmp(g_upd_state, "ready"));
+    pthread_mutex_unlock(&g_upd_lock);
+    if (!announced) update_set_state("checking", NULL, "Checking for updates");
+
+    int forced = 0, skip_api = 0, skip_atom = 0, skip_web = 0;
+    char api[400], atom_url[400], web_url[400];
     snprintf(api, sizeof api, "%s", UPDATE_API_URL);
+    snprintf(atom_url, sizeof atom_url, "%s", UPDATE_ATOM_URL);
+    snprintf(web_url, sizeof web_url, "%s", UPDATE_WEB_URL);
     {
         FILE* cf = fopen(UPDATE_DIR "/update.conf", "r");
         if (cf) {
@@ -3878,66 +4082,153 @@ static int update_check_run(void) {
             while (fgets(line, sizeof line, cf)) {
                 update_trim(line);
                 if (!strncmp(line, "api=", 4) && line[4]) {
-                    snprintf(api, sizeof api, "%s", line + 4);
-                    break;
+                    /* api=<url> points the check at a test feed (authoritative);
+                       api=off skips the API source and exercises the fallbacks */
+                    if (!strcasecmp(line + 4, "off")) {
+                        skip_api = 1;
+                    } else {
+                        snprintf(api, sizeof api, "%s", line + 4);
+                        forced = 1;
+                    }
+                } else if (!strncmp(line, "atom=", 5) && line[5]) {
+                    if (!strcasecmp(line + 5, "off")) skip_atom = 1;
+                    else snprintf(atom_url, sizeof atom_url, "%s", line + 5);
+                } else if (!strncmp(line, "web=", 4) && line[4]) {
+                    if (!strcasecmp(line + 4, "off")) skip_web = 1;
+                    else snprintf(web_url, sizeof web_url, "%s", line + 4);
                 }
             }
             fclose(cf);
         }
     }
 
-    char* body = NULL;
-    size_t blen = 0;
-    long status = 0;
-    int rc = update_http_get(api, &body, &blen, &status, 2 * 1024 * 1024);
-    if (rc != 0 || status != 200 || !body) {
-        slog("update: check failed (%s HTTP %ld)", rc != 0 ? "transport error" : "bad response", status);
-        update_set_state("error", "", "Update check failed (GitHub unreachable)");
+    char tag[64] = "", notes[UPDATE_NOTES_MAX] = "", asset_name[200] = "", asset_url[600] = "";
+    double asset_size = 0;
+    int got = 0;
+    char why[260] = "";
+
+    /* 1) GitHub API: gives tag, release notes, asset name/url/size.
+       It is rate-limited per IP (60/h), so failures/403 fall through. */
+    if (!skip_api) {
+        char* body = NULL;
+        size_t blen = 0;
+        long status = 0;
+        char eff[512] = "", err[200] = "";
+        int rc = update_http_get(api, "Accept: application/vnd.github+json", "SwitchStore-Updater/1.0",
+                                 &body, &blen, &status, 2 * 1024 * 1024, eff, sizeof eff, err, sizeof err);
+        if (rc != 0 || !update_resp_ok(status, body, blen)) {
+            if (rc != 0) snprintf(why, sizeof why, "API: %s", err[0] ? err : "transport error");
+            else snprintf(why, sizeof why, "API: HTTP %ld", status);
+            slog("update: %s", why);
+        } else {
+            cJSON* root = cJSON_ParseWithLength(body, blen);
+            if (!root) {
+                snprintf(why, sizeof why, "API: release JSON could not be parsed");
+                slog("update: %s", why);
+            } else {
+                const char* t = js(root, "tag_name");
+                if (t) snprintf(tag, sizeof tag, "%s", t);
+                const char* release_body = js(root, "body");
+                if (release_body) snprintf(notes, sizeof notes, "%s", release_body);
+                cJSON* assets = cJSON_GetObjectItemCaseSensitive(root, "assets");
+                int na = (assets && cJSON_IsArray(assets)) ? cJSON_GetArraySize(assets) : 0;
+                for (int i = 0; i < na; i++) {
+                    cJSON* a = cJSON_GetArrayItem(assets, i);
+                    const char* nm = js(a, "name");
+                    const char* url = js(a, "browser_download_url");
+                    if (!nm || !url || !*url || !ends_ci(nm, ".zip")) continue;
+                    if (strstr(nm, "PPSA99422")) {
+                        snprintf(asset_name, sizeof asset_name, "%s", nm);
+                        snprintf(asset_url, sizeof asset_url, "%s", url);
+                        asset_size = ji(a, "size", 0);
+                        break;
+                    }
+                    if (!asset_name[0]) {
+                        snprintf(asset_name, sizeof asset_name, "%s", nm);
+                        snprintf(asset_url, sizeof asset_url, "%s", url);
+                        asset_size = ji(a, "size", 0);
+                    }
+                }
+                cJSON_Delete(root);
+                int vtmp[3];
+                if (tag[0] && update_parse_ver(tag, vtmp)) got = 1;
+                else {
+                    tag[0] = 0;
+                    notes[0] = 0;
+                    snprintf(why, sizeof why, "API: release has no usable tag");
+                    slog("update: %s", why);
+                }
+            }
+        }
         free(body);
-        __sync_lock_release(&g_upd_running);
-        return -1;
-    }
-    cJSON* root = cJSON_ParseWithLength(body, blen);
-    free(body);
-    if (!root) {
-        slog("update: release JSON could not be parsed");
-        update_set_state("error", "", "Update check failed (bad release JSON)");
-        __sync_lock_release(&g_upd_running);
-        return -1;
     }
 
-    char tag[64] = "", asset_name[200] = "", asset_url[600] = "";
-    char notes[UPDATE_NOTES_MAX] = "";
-    double asset_size = 0;
-    const char* t = js(root, "tag_name");
-    if (t) snprintf(tag, sizeof tag, "%s", t);
-    const char* release_body = js(root, "body");
-    if (release_body) snprintf(notes, sizeof notes, "%s", release_body);
-    cJSON* assets = cJSON_GetObjectItemCaseSensitive(root, "assets");
-    int na = (assets && cJSON_IsArray(assets)) ? cJSON_GetArraySize(assets) : 0;
-    for (int i = 0; i < na; i++) {
-        cJSON* a = cJSON_GetArrayItem(assets, i);
-        const char* nm = js(a, "name");
-        const char* url = js(a, "browser_download_url");
-        if (!nm || !url || !*url || !ends_ci(nm, ".zip")) continue;
-        if (strstr(nm, "PPSA99422")) {
-            snprintf(asset_name, sizeof asset_name, "%s", nm);
-            snprintf(asset_url, sizeof asset_url, "%s", url);
-            asset_size = ji(a, "size", 0);
-            break;
+    /* 2) GitHub Atom feed: no API rate limit, carries tag + release notes. */
+    if (!got && !forced && !skip_atom) {
+        char* body = NULL;
+        size_t blen = 0;
+        long status = 0;
+        char eff[512] = "", err[200] = "";
+        int rc = update_http_get(atom_url, "Accept: application/atom+xml,application/xml;q=0.9,*/*;q=0.8",
+                                 UA_CHROME, &body, &blen, &status, 2 * 1024 * 1024, eff, sizeof eff, err,
+                                 sizeof err);
+        if (rc == 0 && update_resp_ok(status, body, blen) &&
+            update_parse_atom(body, tag, sizeof tag, notes, sizeof notes)) {
+            int vtmp[3];
+            if (tag[0] && update_parse_ver(tag, vtmp)) {
+                got = 1;
+                slog("update: release read from the Atom feed (%s)", tag);
+            } else tag[0] = 0;
+        } else {
+            slog("update: Atom feed unavailable (%s)", rc != 0 ? (err[0] ? err : "transport error") : "bad response");
         }
-        if (!asset_name[0]) {
-            snprintf(asset_name, sizeof asset_name, "%s", nm);
-            snprintf(asset_url, sizeof asset_url, "%s", url);
-            asset_size = ji(a, "size", 0);
-        }
+        free(body);
     }
-    cJSON_Delete(root);
+
+    /* 3) GitHub web releases/latest: redirects to /releases/tag/<tag>. */
+    if (!got && !forced && !skip_web) {
+        char* body = NULL;
+        size_t blen = 0;
+        long status = 0;
+        char eff[512] = "", err[200] = "";
+        int rc = update_http_get(web_url, "Accept: text/html,application/xhtml+xml", UA_CHROME, &body,
+                                 &blen, &status, 2 * 1024 * 1024, eff, sizeof eff, err, sizeof err);
+        if (rc == 0 && update_resp_ok(status, body, blen)) {
+            const char* tp = strstr(eff, "/releases/tag/");
+            if (!tp && body) tp = strstr(body, "/releases/tag/");
+            if (tp) {
+                tp += 14;
+                size_t n = 0;
+                while (tp[n] && tp[n] != '"' && tp[n] != '<' && tp[n] != '?' && tp[n] != '#' && tp[n] != '/' &&
+                       n + 1 < sizeof tag) {
+                    tag[n] = tp[n];
+                    n++;
+                }
+                tag[n] = 0;
+                int vtmp[3];
+                if (tag[0] && update_parse_ver(tag, vtmp)) {
+                    got = 1;
+                    slog("update: release read from the GitHub releases page (%s)", tag);
+                } else tag[0] = 0;
+            } else slog("update: releases/latest URL had no tag");
+        } else {
+            slog("update: GitHub releases page unavailable (%s)", rc != 0 ? (err[0] ? err : "transport error") : "bad response");
+        }
+        free(body);
+    }
+
+    if (!got) {
+        char detail[320];
+        snprintf(detail, sizeof detail, "%s", why[0] ? why : "no GitHub release source answered");
+        update_fail_soft(detail, forced ? "Update check failed (test feed unreachable)"
+                                        : "Update check failed (GitHub unreachable)");
+        __sync_lock_release(&g_upd_running);
+        return -1;
+    }
 
     int vtmp[3];
-    if (!tag[0] || !update_parse_ver(tag, vtmp)) {
-        slog("update: release has no usable tag");
-        update_set_state("error", "", "Update check failed (bad release tag)");
+    if (!update_parse_ver(tag, vtmp)) {
+        update_fail_soft("release has no usable tag", "Update check failed (bad release tag)");
         __sync_lock_release(&g_upd_running);
         return -1;
     }
@@ -3954,9 +4245,10 @@ static int update_check_run(void) {
         __sync_lock_release(&g_upd_running);
         return 0;
     }
+    if (!asset_url[0]) update_resolve_asset(tag, asset_name, sizeof asset_name, asset_url, sizeof asset_url);
     if (!asset_url[0]) {
         slog("update: release %s has no zip asset", tag);
-        update_set_state("error", tag, "Release has no zip asset");
+        update_fail_soft("release has no zip asset", "Release has no zip asset");
         __sync_lock_release(&g_upd_running);
         return -1;
     }
@@ -4118,10 +4410,23 @@ static int update_trigger_check(void) {
 
 static void* update_loop_thread(void* arg) {
     (void)arg;
-    sleep(5);
+    sleep(4);
+    int fails = 0;
     for (;;) {
-        update_check_run();
-        for (int i = 0; i < 15; i++) sleep(60); /* re-check every 15 minutes */
+        int rc = update_check_run();
+        int wait_s;
+        if (rc == 0) {
+            fails = 0;
+            wait_s = 15 * 60; /* re-check every 15 minutes */
+        } else if (rc == -2) {
+            wait_s = 30; /* a check or install already owns the updater */
+        } else {
+            fails++;
+            wait_s = 15 << (fails > 4 ? 4 : fails - 1); /* 15, 30, 60, 120, 240 s */
+            if (wait_s > 240) wait_s = 240;
+            slog("update: check failed - retrying in %ds", wait_s);
+        }
+        for (int i = 0; i < wait_s; i++) sleep(1);
     }
     return NULL;
 }

@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.9.4-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.9.5-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99422-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -46,6 +46,14 @@ pages and files you ask it to, on your own network.
 
 ## Native PS5 app (`native/`)
 
+> **v2.9.5 — the update prompt actually shows up.** The GitHub release check is
+> no longer one API call that can silently fail: API → Atom feed → releases
+> page fallbacks, fast retries on failure (15 s → 240 s instead of 15 min), the
+> app retries `POST /api/update/check` while the check is failing, an announced
+> release survives a failed re-check, and a stale service can't announce the
+> version the app is already on. Verified on console: prompt shown for a test
+> release, plus live Atom and releases-page fallbacks.
+>
 > **v2.9.4 — "press Cross and nothing happens" fixed, download hangs and stale
 > service fixed.**
 > - **Cross is never dropped any more.** On the detail screen a press was
