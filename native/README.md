@@ -17,6 +17,27 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.9.6 changes
+
+- **The catalogue is no longer gated on link verification.** `/api/status`'s
+  `catalog`, `/api/categories` and `/api/catalog` now include every crawled
+  game unless it was proved undownloadable on the console (`check == 2`).
+  Previously only verified (`check == 1`) games were listed, so a fresh console
+  showed `0 games` and the *Checking game links on console* screen until the
+  entire background pass finished — and if a source rate-limited or WAF'd the
+  verifier, it stayed there forever. Games now appear as soon as the crawl
+  stores them (10-30 s); the verifier keeps running in the background to
+  populate detail caches and hide posts with no console-downloadable link.
+  Opening a game whose detail was not verified yet fetches it live through
+  `/api/game` as before.
+- **Verifier backoff for single-page checks.** The per-game path (romslab post
+  pages, and the fallback for any pending non-batch game) shared no health
+  tracking with the batch path, so 16 workers retried a failing/rate-limited
+  source every 400 ms forever. It now uses the same per-source cooldown
+  (`g_src_next_try`, 2 s → 32 s backoff), resets on success and excludes
+  404/410 posts once.
+- Version bumped to **2.9.6** (`contentVersion` `02.009.006`).
+
 ## v2.9.5 changes
 
 - **Self-update check no longer depends on one GitHub endpoint.** The release

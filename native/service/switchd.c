@@ -35,7 +35,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.5"
+#define SVC_VERSION "2.9.6"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -2471,16 +2471,23 @@ static void* verify_thread_fn(void* arg) {
         int brc = verify_batch_step(vc);
         if (brc > 0) continue;
         if (brc < 0) usleep(150000);
-        int wp_id = 0;
+        int wp_id = 0, src_pick = -1;
+        long long now = now_ms();
         pthread_mutex_lock(&g_cat_lock);
         int pick = -1;
         /* pick a pending game */
         /* Prefer romslab (which cannot be batch-verified) but fall back to any
-           pending game so a stalled batch source never idles the workers. */
+           pending game so a stalled batch source never idles the workers.
+           A source that is failing cools down (g_src_next_try) instead of
+           being hammered by all workers: a WAF/rate-limit answer used to be
+           retried every 400 ms forever, so the pending count never moved. */
         for (int pass = 0; pass < 2 && pick < 0; pass++) {
             for (int i = 0; i < g_ngames; i++) {
                 if (g_games[i].check != 0) continue;
-                int is_rom = gid_src(g_games[i].wp_id) == SRC_ROMSLAB;
+                int gsrc = gid_src(g_games[i].wp_id);
+                if (gsrc < 0 || gsrc > 4) continue;
+                if (__atomic_load_n(&g_src_next_try[gsrc], __ATOMIC_RELAXED) > now) continue;
+                int is_rom = gsrc == SRC_ROMSLAB;
                 if (pass == 0 && !is_rom) continue;
                 if (pick < 0 || (g_games[i].date[0] && strcmp(g_games[i].date, g_games[pick].date) > 0)) pick = i;
             }
@@ -2488,6 +2495,7 @@ static void* verify_thread_fn(void* arg) {
         if (pick >= 0) {
             g_games[pick].check = 3; /* in progress */
             wp_id = g_games[pick].wp_id;
+            src_pick = gid_src(wp_id);
         }
         pthread_mutex_unlock(&g_cat_lock);
         if (!wp_id) {
@@ -2496,11 +2504,18 @@ static void* verify_thread_fn(void* arg) {
         }
         int nopts = 0, status = 0;
         int rc = refresh_detail_cache_ex(wp_id, &nopts, vc, &status);
+        int gone = (rc == -2 || status == 404 || status == 410);
+        if (rc == 0) {
+            __atomic_store_n(&g_src_fails[src_pick], 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_src_next_try[src_pick], 0, __ATOMIC_RELAXED);
+        } else if (!gone && src_pick >= 0) {
+            verify_src_backoff(src_pick);
+        }
         pthread_mutex_lock(&g_cat_lock);
         game_t* g = find_game_locked(wp_id);
         if (g) {
             if (rc == 0) g->check = nopts > 0 ? 1 : 2;
-            else if (rc == -2 || status == 404 || status == 410) g->check = 2; /* gone: exclude */
+            else if (gone) g->check = 2; /* gone: exclude */
             else g->check = 0; /* transient/network error: retry later */
         }
         g_verify_steps++;
@@ -4556,11 +4571,17 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         cJSON_AddStringToObject(o, "service", "switchd");
         cJSON_AddStringToObject(o, "version", SVC_VERSION);
         pthread_mutex_lock(&g_cat_lock);
+        /* The catalogue is NOT gated on verification: a crawled game is visible
+           immediately (check 0/3 pending, 1 verified) and only games proved
+           undownloadable on the console (check 2) are hidden. Gating on
+           check==1 left fresh consoles stuck on "Checking game links on
+           console" with 0 games whenever the background check was slow or a
+           source was rate-limiting. */
         int count = 0, pending = 0, excluded = 0, total = g_ngames;
         for (int i = 0; i < g_ngames; i++) {
-            if (g_games[i].check == 1) count++;
-            else if (g_games[i].check == 0 || g_games[i].check == 3) pending++;
-            else excluded++;
+            if (g_games[i].check == 2) excluded++;
+            else count++;
+            if (g_games[i].check == 0 || g_games[i].check == 3) pending++;
         }
         pthread_mutex_unlock(&g_cat_lock);
         cJSON_AddNumberToObject(o, "catalog", count);
@@ -4616,7 +4637,7 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         int total = 0;
         pthread_mutex_lock(&g_cat_lock);
         for (int i = 0; i < g_ngames; i++) {
-            if (g_games[i].check != 1) continue;
+            if (g_games[i].check == 2) continue; /* only proved-undownloadable games are hidden */
             total++;
             for (int b = 0; b < CAT_COUNT; b++)
                 if (g_games[i].catmask & (1u << b)) counts[b]++;
@@ -4668,7 +4689,7 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         idx = malloc(sizeof(int) * (size_t)(g_ngames > 0 ? g_ngames : 1));
         if (idx) {
             for (int i = 0; i < g_ngames; i++) {
-                if (g_games[i].check != 1) continue; /* only console-downloadable games */
+                if (g_games[i].check == 2) continue; /* hide only games proved undownloadable on console */
                 if (bit >= 0 && !(g_games[i].catmask & (1u << bit))) continue;
                 if (q[0] && !strcasestr(g_games[i].title, q)) continue;
                 idx[nidx++] = i;

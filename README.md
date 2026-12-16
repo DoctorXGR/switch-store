@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.9.5-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.9.6-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99422-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -46,6 +46,18 @@ pages and files you ask it to, on your own network.
 
 ## Native PS5 app (`native/`)
 
+> **v2.9.6 — catalogue loads immediately on every console.** The store no
+> longer waits for the background link check before showing games. Every
+> crawled game is listed straight away (only posts proved undownloadable on
+> the console are hidden), so a fresh install no longer sits on *Checking
+> game links on console* with `0 games` while the verifier works — or forever
+> if a source is rate-limiting it. The verifier also gained per-source
+> backoff on its single-page path (it used to retry a failing source from all
+> 16 workers every 400 ms). Checked on a host build of `switchd` with a
+> synthetic catalogue (pending + verified games listed, excluded hidden, status
+> `catalog` = 2 / `verifyPending` = 1) and booted v2.9.6 on console (stale
+> 2.9.5 service replaced, catalogue refresh clean).
+>
 > **v2.9.5 — the update prompt actually shows up.** The GitHub release check is
 > no longer one API call that can silently fail: API → Atom feed → releases
 > page fallbacks, fast retries on failure (15 s → 240 s instead of 15 min), the
