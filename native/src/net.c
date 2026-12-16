@@ -18,6 +18,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <zlib.h>
 
 static void errset(char* e, size_t n, const char* fmt, ...) {
     if (!e || !n) return;
@@ -194,6 +195,7 @@ typedef struct {
     int status;
     long long content_length; /* -1 unknown */
     int chunked;
+    int gzip;
 } hdrs_t;
 
 static int read_headers(rdr_t* r, char* first, size_t flcap, hdrs_t* h, char* err, size_t errlen) {
@@ -215,6 +217,7 @@ static int read_headers(rdr_t* r, char* first, size_t flcap, hdrs_t* h, char* er
         while (*v == ' ' || *v == '\t') v++;
         if (!strcasecmp(line, "Content-Length")) h->content_length = atoll(v);
         else if (!strcasecmp(line, "Transfer-Encoding") && strstr(v, "chunked")) h->chunked = 1;
+        else if (!strcasecmp(line, "Content-Encoding") && strcasestr(v, "gzip")) h->gzip = 1;
     }
     return 0;
 }
@@ -272,6 +275,76 @@ static int read_body_mem(rdr_t* r, hdrs_t* h, char** out, size_t* outlen, char* 
     return 0;
 }
 
+/* Decompress a gzip response body in place, so JSON page payloads can be
+   compressed by the service without the app needing to know the difference. */
+static int gunzip_body(char** body, size_t* len, char* err, size_t errlen) {
+    if (!body || !*body || !len || *len == 0) return 0;
+    z_stream zs;
+    memset(&zs, 0, sizeof zs);
+    if (inflateInit2(&zs, 15 + 32) != Z_OK) {
+        errset(err, errlen, "gzip init failed");
+        return -1;
+    }
+    size_t cap = (*len) * 3 + 4096;
+    if (cap < 8192) cap = 8192;
+    if (cap > 32 * 1024 * 1024) cap = 32 * 1024 * 1024;
+    unsigned char* out = (unsigned char*)malloc(cap + 1);
+    if (!out) {
+        inflateEnd(&zs);
+        errset(err, errlen, "out of memory");
+        return -1;
+    }
+    zs.next_in = (Bytef*)(*body);
+    zs.avail_in = (uInt)(*len > 0x7FFFFFFFu ? 0x7FFFFFFFu : *len);
+    zs.next_out = out;
+    zs.avail_out = (uInt)(cap > 0x7FFFFFFFu ? 0x7FFFFFFFu : cap);
+    int zr;
+    for (;;) {
+        zr = inflate(&zs, Z_NO_FLUSH);
+        if (zr == Z_STREAM_END) break;
+        if (zr != Z_OK) {
+            free(out);
+            inflateEnd(&zs);
+            errset(err, errlen, "gzip decode failed");
+            return -1;
+        }
+        if (zs.avail_out == 0) {
+            size_t used = (size_t)zs.total_out;
+            if (cap >= 32 * 1024 * 1024) {
+                free(out);
+                inflateEnd(&zs);
+                errset(err, errlen, "gzip body too large");
+                return -1;
+            }
+            size_t ncap = cap * 2;
+            if (ncap > 32 * 1024 * 1024) ncap = 32 * 1024 * 1024;
+            unsigned char* nb = (unsigned char*)realloc(out, ncap + 1);
+            if (!nb) {
+                free(out);
+                inflateEnd(&zs);
+                errset(err, errlen, "out of memory");
+                return -1;
+            }
+            out = nb;
+            cap = ncap;
+            zs.next_out = out + used;
+            zs.avail_out = (uInt)(cap - used);
+        } else {
+            free(out);
+            inflateEnd(&zs);
+            errset(err, errlen, "gzip body truncated");
+            return -1;
+        }
+    }
+    size_t outlen = (size_t)zs.total_out;
+    inflateEnd(&zs);
+    out[outlen] = 0;
+    free(*body);
+    *body = (char*)out;
+    *len = outlen;
+    return 0;
+}
+
 void http_resp_free(http_resp* r) {
     if (!r) return;
     free(r->body);
@@ -294,7 +367,7 @@ int http_request(const char* method, const char* url, const char* token, const c
     size_t rcap = 1024 + strlen(path) + strlen(host) + (token ? strlen(token) : 0) + blen;
     char* req = (char*)malloc(rcap);
     if (!req) { close(fd); errset(err, errlen, "out of memory"); return -1; }
-    int n = snprintf(req, rcap, "%s %s HTTP/1.1\r\nHost: %s:%d\r\nUser-Agent: switch-store-ps5/1.0\r\nAccept: */*\r\nConnection: close\r\n",
+    int n = snprintf(req, rcap, "%s %s HTTP/1.1\r\nHost: %s:%d\r\nUser-Agent: switch-store-ps5/1.0\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nConnection: close\r\n",
                      method, path, host, port);
     if (token && token[0]) n += snprintf(req + n, rcap - (size_t)n, "Authorization: Bearer %s\r\n", token);
     if (body) n += snprintf(req + n, rcap - (size_t)n, "Content-Type: application/json\r\nContent-Length: %zu\r\n", blen);
@@ -315,6 +388,8 @@ int http_request(const char* method, const char* url, const char* token, const c
     int rc = read_headers(&r, first, sizeof first, &h, err, errlen);
     if (rc == 0) {
         rc = read_body_mem(&r, &h, &out->body, &out->len, err, errlen);
+        if (rc == 0 && h.gzip && out->body && out->len > 0)
+            rc = gunzip_body(&out->body, &out->len, err, errlen);
         if (rc == 0) out->status = h.status;
     }
     close(fd);

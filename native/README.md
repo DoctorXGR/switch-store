@@ -17,6 +17,57 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.9.7 changes
+
+- **Stuck loading pages / empty store fixes.**
+  - App background pollers (status, covers, downloads list, library, active
+    job) each have their own request lane instead of sharing the single
+    foreground slot with catalogue/detail/download actions. A slow cover or
+    job poll can no longer make the next page sit on "Loading…" waiting for a
+    slot.
+  - Categories auto-refresh during a crawl/verify pass updates the sidebar
+    counts without wiping and reloading the grid every few seconds; the grid
+    reloads only when it has nothing to show yet or the category vanished.
+  - Console service concurrency reduced from 10 crawl workers + 16 verifiers
+    to **4 + 4** and verifiers wait until the crawl finishes. The old load
+    caused TLS timeouts across every source on fresh installs, which made
+    probes and live detail pages look stuck.
+  - Crawl probes run in parallel with a 15 s budget; a failed probe queues a
+    4-page bootstrap batch instead of 101 doomed romslab pages. Partial crawls
+    retry twice, empty catalogues retry with 8 s → 30 s backoff, and the
+    verifier flushes its final results when the last pending game finishes
+    (previously the final <100 checks were lost on restart and re-verified
+    forever).
+  - Catalogue format SS6 migration re-opens previously excluded games once
+    (except romslab posts before 2026-04-18, which are DataNodes-only), so a
+    bad old verification pass heals itself. Pending games are visible
+    immediately (v2.9.6 behaviour).
+  - On-demand `/api/game/<id>` fetches now time out at 10 s (verifier keeps
+    18 s), so a slow source shows an error/Retry inside the app's 25 s client
+    timeout instead of sitting on Loading.
+  - **Legacy `PPSA99420` cleanup.** If `/data/homebrew/PPSA99420` is an old
+    Switch Store package (param.json contentId contains `SWITCHSTORE`; PS5MC/
+    Kodi is never touched), switchd moves it to
+    `/data/switchstore/legacy-PPSA99420` so the stale 2.4.0 tile disappears.
+    Users still launching v2.4.0 should delete that old folder and launch the
+    new `PPSA99422` tile.
+- **Smaller API pages (gzip).** JSON responses are gzip-compressed when the
+  client sends `Accept-Encoding: gzip`; the app inflates them with zlib. A
+  36-game `/api/catalog` page dropped from 4,684 to ~1,150 bytes on the wire.
+- **Automatic diagnostic upload.** `switchd` pushes a combined report (app log,
+  service log, updater log + catalogue/update summary) as an ntfy attachment
+  at boot, after crawl, on errors and every 6 hours (rate-limited); the app
+  also asks via `POST /api/diag/upload` on startup failures. The owner's Vera
+  poller archives them under `Vera/logs/switch-store-reports/` so ntfy's 12 h
+  retention is not a limit.
+- **Auto-update hardening.** `update_download` now aborts a stalled transfer
+  via its progress callback (60 s without progress or 10 min total), checks the
+  downloaded zip against the release asset size, and reports the real curl
+  error to the prompt. Verified end-to-end on console: check → prompt shown →
+  download → stage → updater swap (6 files, 0 failures) → relaunch → applied
+  cleanup → up to date.
+- Version bumped to **2.9.7** (`contentVersion` `02.009.007`).
+
 ## v2.9.6 changes
 
 - **The catalogue is no longer gated on link verification.** `/api/status`'s

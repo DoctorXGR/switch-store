@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.9.6-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.9.7-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99422-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -46,6 +46,39 @@ pages and files you ask it to, on your own network.
 
 ## Native PS5 app (`native/`)
 
+> **v2.9.7 — stuck loading pages fixed, smaller API pages, automatic
+> diagnostics upload.** If you still see **v2.4.0 / 0 games**: that is the old
+> `PPSA99420` Switch Store folder. Copy `PPSA99422/` to `/data/homebrew/` and
+> launch the new **Switch Store** tile; v2.9.7 also retires an old
+> `PPSA99420` Switch Store package automatically on launch (PS5MC/Kodi is not
+> touched). What changed:
+> - **No more stuck pages from request-slot starvation.** The app's status,
+>   cover, downloads, library and job pollers now have their own request lanes
+>   instead of tying up the single slot the catalogue/detail/download actions
+>   need. Category count refreshes during a crawl update the sidebar without
+>   wiping and reloading the grid. On-demand detail pages time out at 10 s
+>   instead of hanging for the app's full 25 s client timeout.
+> - **Fresh consoles stop timing out every source.** Console service
+>   concurrency is now 4 crawl workers + 4 verifiers (was 10 + 16); verifiers
+>   wait until the crawl ends. Crawl probes run in parallel with a 15 s budget
+>   and a failed probe queues 4 bootstrap pages instead of 101 dead ones;
+>   partial crawls retry and empty catalogues back off 8 s → 30 s. The final
+>   <100 verifier results are flushed to disk instead of being re-verified on
+>   every restart, and an SS6 catalogue migration re-opens previously excluded
+>   games once (except old DataNodes-only romslab posts) so bad exclusions
+>   heal.
+> - **Smaller pages without losing games.** JSON API pages are gzip-compressed
+>   when the app asks (a 36-game catalogue page is ~1.1 KB instead of ~4.7 KB);
+>   the app inflates them transparently with zlib.
+> - **Logs from every console upload automatically.** `switchd` pushes a
+>   combined report (app + service + updater logs, counts) to the owner's ntfy
+>   topic at boot, after crawl, on errors and every 6 h; the service rate-limits
+>   it and Vera's poller archives reports under `logs/switch-store-reports/`.
+> - **Auto-update verified end-to-end on console:** GitHub/test feed check →
+>   prompt with release notes → download → stage → `updater.elf` file swap and
+>   relaunch → cleanup. Update downloads now abort after 60 s without progress
+>   (or 10 min total) and check the downloaded zip size.
+>
 > **v2.9.6 — catalogue loads immediately on every console.** The store no
 > longer waits for the background link check before showing games. Every
 > crawled game is listed straight away (only posts proved undownloadable on
@@ -482,6 +515,13 @@ GET /assets/romm/resources/covers/<file>
 
 Verified on a real PS5 (firmware 13.60):
 
+- v2.9.7: app 2.9.7 + service 2.9.7 boot, full 131-page crawl with 4 workers
+  (0 failed pages), catalogue 3,924 playable games, gzip catalog page
+  4,684 → 1,150 bytes decoded correctly by the app, diagnostics report
+  uploaded from the console and archived, auto-update tested end-to-end with a
+  local release feed (check → app prompt logged → API install → stage →
+  `updater.elf` copied 6 files with 0 failures → relaunch → release discarded
+  as already applied → up to date).
 - v2.9.0 normal path: app boots, `service started from /app0/switchd.elf`,
   service 2.9.0 online (payload with free-space reporting)
 - v2.9.0 in-process fallback (`inproc=1`): service 2.9.0 runs inside the title

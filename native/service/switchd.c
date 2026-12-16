@@ -16,6 +16,7 @@
 #include <ctype.h>
 #include "ca.h"
 #include <curl/curl.h>
+#include <zlib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -35,7 +36,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.6"
+#define SVC_VERSION "2.9.7"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -788,12 +789,60 @@ static unsigned char initial_check(int wp_id, const char* date) {
     return 0;
 }
 
+/* Remove an old Switch Store install left behind under the retired title ID
+   PPSA99420. Only touches the folder when its param.json proves it is Switch
+   Store (contentId contains SWITCHSTORE); PS5MC/Kodi and other apps share
+   that title ID and are never touched. */
+static void tree_rm_rf(const char* path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR* d = opendir(path);
+        if (d) {
+            struct dirent* e;
+            while ((e = readdir(d))) {
+                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                char child[600];
+                snprintf(child, sizeof child, "%s/%s", path, e->d_name);
+                tree_rm_rf(child);
+            }
+            closedir(d);
+        }
+        rmdir(path);
+    } else {
+        unlink(path);
+    }
+}
+
+static void cleanup_legacy_switchstore(void) {
+    const char* legacy = "/data/homebrew/PPSA99420";
+    char pp[400];
+    snprintf(pp, sizeof pp, "%s/sce_sys/param.json", legacy);
+    FILE* f = fopen(pp, "rb");
+    if (!f) return;
+    char buf[2048];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    if (!strstr(buf, "SWITCHSTORE") && !strstr(buf, "Switch Store")) return;
+    mkdir_p(DATA_ROOT);
+    char dst[400];
+    snprintf(dst, sizeof dst, "%s/legacy-PPSA99420", DATA_ROOT);
+    tree_rm_rf(dst);
+    if (rename(legacy, dst) == 0) {
+        slog("legacy: retired old Switch Store PPSA99420 install -> %s", dst);
+    } else {
+        tree_rm_rf(legacy);
+        slog("legacy: removed old Switch Store PPSA99420 install (rename failed: %d)", errno);
+    }
+}
+
 static void save_catalog_locked(void) {
     char tmp[512];
     snprintf(tmp, sizeof tmp, CATALOG_FILE ".tmp");
     FILE* f = fopen(tmp, "w");
     if (!f) return;
-    fprintf(f, "SS5\t%d\n", g_ngames);
+    fprintf(f, "SS6\t%d\n", g_ngames);
     for (int i = 0; i < g_ngames; i++) {
         game_t* g = &g_games[i];
         char title[230], slug[170], cover[320];
@@ -816,12 +865,13 @@ static void load_catalog(void) {
     char line[2048];
     if (!fgets(line, sizeof line, f) ||
         (strncmp(line, "SS2\t", 4) != 0 && strncmp(line, "SS3\t", 4) != 0 && strncmp(line, "SS4\t", 4) != 0 &&
-         strncmp(line, "SS5\t", 4) != 0)) {
+         strncmp(line, "SS5\t", 4) != 0 && strncmp(line, "SS6\t", 4) != 0)) {
         fclose(f);
         return;
     }
     int ss2 = strncmp(line, "SS2\t", 4) == 0;
     int ss5 = strncmp(line, "SS5\t", 4) == 0;
+    int ss6 = strncmp(line, "SS6\t", 4) == 0;
     int dropped = 0;
     while (fgets(line, sizeof line, f)) {
         char* nl = strpbrk(line, "\r\n");
@@ -873,9 +923,30 @@ static void load_catalog(void) {
         g_ngames++;
     }
     fclose(f);
-    slog("catalogue loaded: %d games%s%s", g_ngames, ss5 ? "" : " (migrated)", dropped ? " - dropped nswvault entries" : "");
+    /* SS6 migration: earlier builds sometimes excluded a post permanently
+       after a transient source failure / parser gap. Re-open every excluded
+       entry except the romslab pre-2026-04-18 DataNodes-only posts (those are
+       known-undownloadable and not worth re-fetching). v2.9.7+ shows pending
+       entries immediately, so the healed games appear right away while the
+       verifier rechecks them in the background. */
+    int healed = 0;
+    if (!ss6) {
+        for (int i = 0; i < g_ngames; i++) {
+            game_t* g = &g_games[i];
+            if (g->check != 2) continue;
+            int old_romslab = gid_src(g->wp_id) == SRC_ROMSLAB && g->date[0] &&
+                              strcmp(g->date, ROMSLAB_CUTOFF_DATE) < 0;
+            if (!old_romslab) {
+                g->check = 0;
+                healed++;
+            }
+        }
+    }
+    slog("catalogue loaded: %d games%s%s", g_ngames, ss6 ? "" : " (migrated)",
+         dropped ? " - dropped nswvault entries" : "");
     if (dropped) slog("catalogue: purged %d removed nswvault/1Fichier entries", dropped);
-    if (!ss5 || dropped) save_catalog_locked();
+    if (healed) slog("catalogue: re-opened %d previously excluded games for verification", healed);
+    if (!ss6 || !ss5 || dropped) save_catalog_locked();
 }
 
 /* Insert or update a game. Caller holds g_cat_lock. Returns 1 if new. */
@@ -994,7 +1065,7 @@ static void probe_wp_totals_url(const char* url, wp_totals_t* t) {
     m.data = malloc(8192);
     if (!m.data) { curl_dispose(c); return; }
     m.cap = 8192;
-    curl_common(c, 30);
+    curl_common(c, 15);
     curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, wp_totals_header);
     curl_easy_setopt(c, CURLOPT_HEADERDATA, t);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
@@ -1007,7 +1078,7 @@ static void probe_wp_totals_url(const char* url, wp_totals_t* t) {
         curl_easy_setopt(c, CURLOPT_USERAGENT, attempt ? UA_SIMPLE : UA_CHROME);
         curl_easy_setopt(c, CURLOPT_URL, url);
         curl_wd_t wd;
-        curl_wd_apply(c, &wd, 30 + 15);
+        curl_wd_apply(c, &wd, 15 + 10);
         CURLcode prc = curl_easy_perform(c);
         curl_wd_clear(c);
         if (prc == CURLE_ABORTED_BY_CALLBACK)
@@ -1062,7 +1133,7 @@ static void catmap_load(const char* base, catmap_t* m) {
     char* body = NULL;
     size_t len = 0;
     long st = 0;
-    if (curl_get_mem(url, &body, &len, &st, 25, 512 * 1024) != 0 || st != 200 || !body) { free(body); return; }
+    if (curl_get_mem(url, &body, &len, &st, 10, 512 * 1024) != 0 || st != 200 || !body) { free(body); return; }
     cJSON* root = cJSON_ParseWithLength(body, len);
     free(body);
     if (!root || !cJSON_IsArray(root)) { cJSON_Delete(root); return; }
@@ -1118,7 +1189,7 @@ static void load_romsns_slugcats(void) {
         char* body = NULL;
         size_t len = 0;
         long st = 0;
-        if (curl_get_mem(url, &body, &len, &st, 40, 8 * 1024 * 1024) != 0 || st != 200 || !body) { free(body); break; }
+        if (curl_get_mem(url, &body, &len, &st, 15, 8 * 1024 * 1024) != 0 || st != 200 || !body) { free(body); break; }
         cJSON* root = cJSON_ParseWithLength(body, len);
         free(body);
         if (!root || !cJSON_IsArray(root)) { cJSON_Delete(root); break; }
@@ -1165,18 +1236,18 @@ static void crawl_page(int page, int* pages_out, int* total_out, int* added_out,
     long st = 0;
     *added_out = 0;
     int fetched = 0;
-    for (int attempt = 0; attempt < 3 && !fetched; attempt++) {
+    for (int attempt = 0; attempt < 2 && !fetched; attempt++) {
         free(body);
         body = NULL;
         len = 0;
         st = 0;
-        if (curl_get_mem(url, &body, &len, &st, 40, 32 * 1024 * 1024) != 0 || !body) {
-            if (attempt < 2) { usleep(400000u * (unsigned)(attempt + 1)); continue; }
+        if (curl_get_mem(url, &body, &len, &st, 25, 32 * 1024 * 1024) != 0 || !body) {
+            if (attempt < 1) { usleep(500000u * (unsigned)(attempt + 1)); continue; }
             break;
         }
         if (st == 400) { *pages_out = page - 1; free(body); return; }
         if (st == 200) { fetched = 1; break; }
-        if (st >= 500 && attempt < 2) { usleep(400000u * (unsigned)(attempt + 1)); continue; }
+        if (st >= 500 && attempt < 1) { usleep(500000u * (unsigned)(attempt + 1)); continue; }
         break;
     }
     if (!fetched) {
@@ -1266,18 +1337,18 @@ static void crawl_dlarchive_page(int page, int* added_out) {
     long st = 0;
     *added_out = 0;
     int fetched = 0;
-    for (int attempt = 0; attempt < 3 && !fetched; attempt++) {
+    for (int attempt = 0; attempt < 2 && !fetched; attempt++) {
         free(body);
         body = NULL;
         len = 0;
         st = 0;
-        if (curl_get_mem(url, &body, &len, &st, 40, 32 * 1024 * 1024) != 0 || !body) {
-            if (attempt < 2) { usleep(400000u * (unsigned)(attempt + 1)); continue; }
+        if (curl_get_mem(url, &body, &len, &st, 25, 32 * 1024 * 1024) != 0 || !body) {
+            if (attempt < 1) { usleep(500000u * (unsigned)(attempt + 1)); continue; }
             break;
         }
         if (st == 400) { free(body); return; }
         if (st == 200) { fetched = 1; break; }
-        if (st >= 500 && attempt < 2) { usleep(400000u * (unsigned)(attempt + 1)); continue; }
+        if (st >= 500 && attempt < 1) { usleep(500000u * (unsigned)(attempt + 1)); continue; }
         break;
     }
     if (!fetched) {
@@ -1330,18 +1401,18 @@ static void crawl_wp_games_page(const char* base, int src, int page, const catma
     long st = 0;
     *added_out = 0;
     int fetched = 0;
-    for (int attempt = 0; attempt < 3 && !fetched; attempt++) {
+    for (int attempt = 0; attempt < 2 && !fetched; attempt++) {
         free(body);
         body = NULL;
         len = 0;
         st = 0;
-        if (curl_get_mem(url, &body, &len, &st, 40, 32 * 1024 * 1024) != 0 || !body) {
-            if (attempt < 2) { usleep(400000u * (unsigned)(attempt + 1)); continue; }
+        if (curl_get_mem(url, &body, &len, &st, 25, 32 * 1024 * 1024) != 0 || !body) {
+            if (attempt < 1) { usleep(500000u * (unsigned)(attempt + 1)); continue; }
             break;
         }
         if (st == 400) { free(body); return; }
         if (st == 200) { fetched = 1; break; }
-        if (st >= 500 && attempt < 2) { usleep(400000u * (unsigned)(attempt + 1)); continue; }
+        if (st >= 500 && attempt < 1) { usleep(500000u * (unsigned)(attempt + 1)); continue; }
         break;
     }
     if (!fetched) {
@@ -1391,7 +1462,10 @@ typedef struct {
 } crawl_job_t;
 
 #define CRAWL_JOBS_MAX 600
-#define CRAWL_WORKERS 10
+/* The console's network stack chokes on too many simultaneous TLS handshakes
+   (the old 10 crawl workers + 16 verifier threads produced mass timeouts and
+   made the service look frozen). Keep the pool modest and reliable. */
+#define CRAWL_WORKERS 4
 static crawl_job_t g_cjobs[CRAWL_JOBS_MAX];
 static int g_ncjobs, g_cjob_next, g_cpages_done;
 static volatile int g_crawl_enqueue_done;
@@ -1479,8 +1553,47 @@ static void crawl_marker_write(void) {
     }
 }
 
+static void diag_trigger_async(const char* reason);
+
+typedef struct {
+    const char* url;
+    wp_totals_t t;
+} probe_req_t;
+
+static void* probe_thread_fn(void* arg) {
+    probe_req_t* p = (probe_req_t*)arg;
+    probe_wp_totals_url(p->url, &p->t);
+    return NULL;
+}
+
+/* Probe the five source totals concurrently: on a down/slow network the old
+   sequential probes spent minutes here before the first catalogue page. */
+static void probe_all_totals(wp_totals_t out[5]) {
+    const char* web_base[3] = {SITE_NSWITCHROMS, SITE_ROMSNS, SITE_ROMSSWITCH};
+    probe_req_t req[5];
+    char web_url[3][300];
+    req[0].url = ROMSLAB "/wp-json/wp/v2/posts?per_page=1&_fields=id";
+    req[1].url = DLARCHIVE "/wp-json/wp/v2/roms?per_page=1&_fields=id";
+    for (int i = 0; i < 3; i++) {
+        snprintf(web_url[i], sizeof web_url[i], "%s/wp-json/wp/v2/posts?per_page=1&_fields=id", web_base[i]);
+        req[2 + i].url = web_url[i];
+    }
+    pthread_t th[5];
+    int started[5] = {0};
+    for (int i = 0; i < 5; i++) {
+        memset(&req[i].t, 0, sizeof req[i].t);
+        if (pthread_create(&th[i], NULL, probe_thread_fn, &req[i]) == 0) started[i] = 1;
+    }
+    for (int i = 0; i < 5; i++) {
+        if (started[i]) pthread_join(th[i], NULL);
+        else probe_wp_totals_url(req[i].url, &req[i].t);
+        out[i] = req[i].t;
+    }
+}
+
 static void* crawl_thread(void* arg) {
     (void)arg;
+    int empty_retries = 0, repair_rounds = 0;
     for (;;) {
         g_crawling = 1;
         g_crawl_err[0] = 0;
@@ -1503,42 +1616,33 @@ static void* crawl_thread(void* arg) {
         g_crawl_page = 0;
         g_crawl_enqueue_done = 0;
 
-        /* 1. romslab first: with its page count known, workers start crawling
-           right away so games appear on screen within seconds. */
-        wp_totals_t wt;
-        probe_wp_totals(&wt);
-        int rs_total = (int)wt.total;
-        int rs_pages = rs_total > 0 ? (rs_total + 99) / 100 : (quick ? 3 : 101);
+        wp_totals_t wt[5];
+        probe_all_totals(wt);
+        int rs_total = (int)wt[0].total;
+        int dl_total = (int)wt[1].total;
+        int web_total[3] = {(int)wt[2].total, (int)wt[3].total, (int)wt[4].total};
+        const char* web_base[3] = {SITE_NSWITCHROMS, SITE_ROMSNS, SITE_ROMSSWITCH};
+        int probes_bad = 0;
+        for (int i = 0; i < 5; i++)
+            if (wt[i].total <= 0) probes_bad++;
+        if (probes_bad) slog("crawl: %d source probe(s) returned no total (network/WAF?)", probes_bad);
+
+        /* If the probe failed on a fresh store, queueing 101 romslab pages
+           meant 10 workers × 3×40s timeouts before the crawl could end and
+           retry. Queue a small bootstrap batch instead and let repair rounds
+           fill the rest when the network responds. */
+        int rs_pages = rs_total > 0 ? (rs_total + 99) / 100 : (quick ? 3 : (probes_bad ? 4 : 1));
         g_src_kind_pages[0] = rs_pages;
         int rs_n = quick ? (rs_pages < 2 ? rs_pages : 2) : rs_pages;
         for (int page = 1; page <= rs_n; page++) crawl_queue_add(0, page);
-        g_crawl_total = rs_total;
+        g_crawl_total = rs_total + dl_total + web_total[0] + web_total[1] + web_total[2];
         g_crawl_pages = g_ncjobs > 0 ? g_ncjobs : 1;
 
-        pthread_t th[CRAWL_WORKERS];
-        int nth = 0;
-        for (int i = 0; i < CRAWL_WORKERS; i++) {
-            if (pthread_create(&th[i], NULL, crawl_worker, NULL) == 0) nth++;
-            else break;
-        }
-
-        /* 2. while romslab is being fetched, probe and queue the other sources
-           (their genre maps are loaded first). */
-        probe_wp_totals_url(DLARCHIVE "/wp-json/wp/v2/roms?per_page=1&_fields=id", &wt);
-        int dl_total = (int)wt.total;
         int dl_pages = dl_total > 0 ? (dl_total + 99) / 100 : 0;
         g_src_kind_pages[1] = dl_pages;
-        const char* web_base[3] = {SITE_NSWITCHROMS, SITE_ROMSNS, SITE_ROMSSWITCH};
-        int web_total[3] = {0, 0, 0};
         int web_pages[3] = {0, 0, 0};
-        for (int i = 0; i < 3; i++) {
-            char u[300];
-            snprintf(u, sizeof u, "%s/wp-json/wp/v2/posts?per_page=1&_fields=id", web_base[i]);
-            probe_wp_totals_url(u, &wt);
-            web_total[i] = (int)wt.total;
+        for (int i = 0; i < 3; i++)
             web_pages[i] = web_total[i] > 0 ? (web_total[i] + 99) / 100 : 0;
-        }
-        g_crawl_total = rs_total + dl_total + web_total[0] + web_total[1] + web_total[2];
         int dl_n = quick ? (dl_pages < 2 ? dl_pages : 2) : dl_pages;
         if (dl_n > 0) load_romsns_slugcats(); /* genre join map for dlarchive posts */
         for (int page = 1; page <= dl_n; page++) crawl_queue_add(1, page);
@@ -1553,6 +1657,12 @@ static void* crawl_thread(void* arg) {
         g_crawl_enqueue_done = 1;
         pthread_mutex_unlock(&g_cjob_lock);
 
+        pthread_t th[CRAWL_WORKERS];
+        int nth = 0;
+        for (int i = 0; i < CRAWL_WORKERS; i++) {
+            if (pthread_create(&th[i], NULL, crawl_worker, NULL) == 0) nth++;
+            else break;
+        }
         if (nth == 0) crawl_worker(NULL); /* fallback: do it on this thread */
         for (int i = 0; i < nth; i++) pthread_join(th[i], NULL);
 
@@ -1563,15 +1673,34 @@ static void* crawl_thread(void* arg) {
         pthread_mutex_unlock(&g_cat_lock);
         int failed = g_crawl_failed;
         slog("crawl done: %d games (%d failed pages)", total, failed);
-        if (total > 0 && failed == 0) crawl_marker_write();
-        else if (total > 0) unlink(CRAWL_MARKER);
+        if (total > 0 && failed == 0 && probes_bad == 0) {
+            crawl_marker_write();
+            empty_retries = 0;
+            repair_rounds = 0;
+            diag_trigger_async("crawl-done");
+            return NULL;
+        }
+        if (total > 0) unlink(CRAWL_MARKER);
         if (total == 0) {
             /* Network may not be up yet at boot, or every source was blocked
                for a moment: keep retrying instead of leaving an empty store. */
-            slog("catalogue is empty; retrying in 8s");
-            sleep(8);
+            empty_retries++;
+            slog("catalogue is empty; retrying in %ds (attempt %d)",
+                 empty_retries < 4 ? 8 : 30, empty_retries);
+            diag_trigger_async("crawl-empty");
+            sleep(empty_retries < 4 ? 8 : 30);
             continue;
         }
+        /* Partial crawl: retry a couple of times with a pause so a transient
+           source/probe failure heals without user action, then stop. */
+        if (repair_rounds < 2) {
+            repair_rounds++;
+            slog("crawl incomplete (failed=%d probes_bad=%d) - retrying in 12s (round %d)",
+                 failed, probes_bad, repair_rounds);
+            sleep(12);
+            continue;
+        }
+        diag_trigger_async("crawl-incomplete");
         return NULL;
     }
 }
@@ -2226,13 +2355,17 @@ static char* build_game_detail_ex(int gid, int refresh, int* status_out, vcurl_t
         }
     }
     cJSON* opts = NULL;
+    /* Background verifier gets the longer 18s transfer budget; an on-demand
+       /api/game request from the app must answer before the app's client
+       timeout, otherwise the detail page sits on "Loading..." for 25s. */
+    int fetch_timeout = vc ? 18 : 10;
     if (src == SRC_ROMSLAB) {
         char post_url[400];
         snprintf(post_url, sizeof post_url, ROMSLAB "/%s/", meta_slug);
         char* html = NULL;
         size_t hlen = 0;
         long hstatus = 0;
-        if (vcurl_get(vc, post_url, &html, &hlen, &hstatus, 18) != 0 || hstatus != 200 || !html) {
+        if (vcurl_get(vc, post_url, &html, &hlen, &hstatus, fetch_timeout) != 0 || hstatus != 200 || !html) {
             slog("detail: post fetch failed for %d (%ld)", gid, hstatus);
             free(html);
             if (!refresh) {
@@ -2257,7 +2390,7 @@ static char* build_game_detail_ex(int gid, int refresh, int* status_out, vcurl_t
         char* body = NULL;
         size_t blen = 0;
         long bst = 0;
-        if (vcurl_get(vc, api_url, &body, &blen, &bst, 18) != 0 || bst != 200 || !body) {
+        if (vcurl_get(vc, api_url, &body, &blen, &bst, fetch_timeout) != 0 || bst != 200 || !body) {
             slog("detail: %s api fetch failed for %d (%ld)", src_label(src), gid, bst);
             free(body);
             if (!refresh) {
@@ -2322,6 +2455,19 @@ static int refresh_detail_cache(int wp_id, int* nopts_out, vcurl_t* vc) {
 
 static volatile int g_verify_stop = 0;
 static int g_verify_steps = 0;
+static int g_verify_dirty = 0; /* unsaved check-state changes */
+
+/* Caller holds g_cat_lock. Save every 100 changes, and callers also flush
+   when the last pending entry finishes (without that, the final <100 results
+   were lost on every service restart and got re-verified forever). */
+static void verify_note_change_locked(void) {
+    g_verify_steps++;
+    g_verify_dirty = 1;
+    if (g_verify_steps % 100 == 0) {
+        save_catalog_locked();
+        g_verify_dirty = 0;
+    }
+}
 
 /* The newer sources expose their full post body through the WP REST API, so
    up to 100 pending games can be verified in ONE request (?include=id,id,...)
@@ -2440,8 +2586,7 @@ static int verify_batch_step(vcurl_t* vc) {
         pthread_mutex_lock(&g_cat_lock);
         g = find_game_locked(gid);
         if (g) g->check = nopts > 0 ? 1 : 2;
-        g_verify_steps++;
-        if (g_verify_steps % 100 == 0) save_catalog_locked();
+        verify_note_change_locked();
         pthread_mutex_unlock(&g_cat_lock);
         done++;
     }
@@ -2456,7 +2601,7 @@ static int verify_batch_step(vcurl_t* vc) {
         pthread_mutex_lock(&g_cat_lock);
         for (int i = 0; i < n; i++) {
             game_t* g = find_game_locked(gids[i]);
-            if (g && g->check == 3) g->check = 2;
+            if (g && g->check == 3) { g->check = 2; g_verify_dirty = 1; }
         }
         pthread_mutex_unlock(&g_cat_lock);
     }
@@ -2465,6 +2610,9 @@ static int verify_batch_step(vcurl_t* vc) {
 
 static void* verify_thread_fn(void* arg) {
     (void)arg;
+    /* Let the catalogue crawl/probes have the console's network to themselves
+       first; pending games are already visible in v2.9.6+ while this runs. */
+    while (g_crawling) usleep(300000);
     vcurl_t* vc = vcurl_new();
     for (;;) {
         if (g_verify_stop) break;
@@ -2499,6 +2647,18 @@ static void* verify_thread_fn(void* arg) {
         }
         pthread_mutex_unlock(&g_cat_lock);
         if (!wp_id) {
+            pthread_mutex_lock(&g_cat_lock);
+            if (g_verify_dirty) {
+                int any_pending = 0;
+                for (int i = 0; i < g_ngames; i++) {
+                    if (g_games[i].check == 0 || g_games[i].check == 3) { any_pending = 1; break; }
+                }
+                if (!any_pending) {
+                    save_catalog_locked();
+                    g_verify_dirty = 0;
+                }
+            }
+            pthread_mutex_unlock(&g_cat_lock);
             usleep(400000);
             continue;
         }
@@ -2517,9 +2677,8 @@ static void* verify_thread_fn(void* arg) {
             if (rc == 0) g->check = nopts > 0 ? 1 : 2;
             else if (gone) g->check = 2; /* gone: exclude */
             else g->check = 0; /* transient/network error: retry later */
+            verify_note_change_locked();
         }
-        g_verify_steps++;
-        if (g_verify_steps % 100 == 0) save_catalog_locked();
         pthread_mutex_unlock(&g_cat_lock);
         if (rc != 0) usleep(400000);
         else usleep(15000);
@@ -3754,12 +3913,29 @@ static size_t update_write_cb(char* d, size_t a, size_t b, void* u) {
     return fwrite(d, a, b, (FILE*)u);
 }
 
+typedef struct {
+    long long start_ms;
+    long long last_ms;
+    long long last_now;
+} upd_wd_t;
+
 static int update_progress_cb(void* u, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal,
                               curl_off_t ulnow) {
-    (void)u;
+    upd_wd_t* w = (upd_wd_t*)u;
     (void)ultotal;
     (void)ulnow;
     update_set_progress((double)dlnow, (double)dltotal);
+    if (!w) return 0;
+    long long now = now_ms();
+    if ((long long)dlnow != w->last_now) {
+        w->last_now = (long long)dlnow;
+        w->last_ms = now;
+    }
+    /* On the console CURLOPT_TIMEOUT has been seen not to fire on a stalled
+       TLS transfer. Abort an update download that makes no progress for 60s
+       or runs past 10 minutes, instead of wedging the update overlay. */
+    if (now - w->start_ms > 600000LL) return 1;
+    if (now - w->last_ms > 60000LL) return 1;
     return 0;
 }
 
@@ -3832,13 +4008,18 @@ static int update_http_get(const char* url, const char* accept, const char* ua, 
     return 0;
 }
 
-static int update_download(const char* url, const char* path, long* out_status) {
+static int update_download(const char* url, const char* path, long* out_status, char* err, size_t errcap) {
     if (out_status) *out_status = 0;
+    if (err && errcap) err[0] = 0;
     FILE* f = fopen(path, "wb");
-    if (!f) return -1;
+    if (!f) {
+        if (err && errcap) snprintf(err, errcap, "cannot write update file");
+        return -1;
+    }
     CURL* c = curl_new();
     if (!c) {
         fclose(f);
+        if (err && errcap) snprintf(err, errcap, "curl init failed");
         return -1;
     }
     struct curl_blob blob = {(void*)orbit_ca_pem, orbit_ca_pem_len, CURL_BLOB_COPY};
@@ -3855,8 +4036,15 @@ static int update_download(const char* url, const char* path, long* out_status) 
     curl_easy_setopt(c, CURLOPT_URL, url);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, update_write_cb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, f);
+    char cebuf[CURL_ERROR_SIZE];
+    cebuf[0] = 0;
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, cebuf);
+    upd_wd_t wd;
+    wd.start_ms = wd.last_ms = now_ms();
+    wd.last_now = -1;
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, update_progress_cb);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, &wd);
     CURLcode rc = curl_easy_perform(c);
     long st = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
@@ -3865,7 +4053,13 @@ static int update_download(const char* url, const char* path, long* out_status) 
     fsync(fileno(f));
     fclose(f);
     if (out_status) *out_status = st;
-    return rc == CURLE_OK ? 0 : -1;
+    if (rc != CURLE_OK) {
+        if (err && errcap)
+            snprintf(err, errcap, "%s%s%s", rc == CURLE_ABORTED_BY_CALLBACK ? "transfer stalled" : curl_easy_strerror(rc),
+                     cebuf[0] ? " - " : "", cebuf);
+        return -1;
+    }
+    return 0;
 }
 
 #define UPDATE_WEB_URL "https://github.com/DoctorXGR/switch-store/releases/latest"
@@ -4311,12 +4505,26 @@ static void* update_install_thread(void* arg) {
     snprintf(part, sizeof part, "%s/latest.zip.part", UPDATE_DIR);
     snprintf(zip, sizeof zip, "%s/latest.zip", UPDATE_DIR);
     long dstatus = 0;
-    if (update_download(url, part, &dstatus) != 0 || dstatus != 200) {
-        slog("update: download failed (HTTP %ld)", dstatus);
+    char derr[200] = "";
+    if (update_download(url, part, &dstatus, derr, sizeof derr) != 0 || dstatus != 200) {
+        slog("update: download failed (HTTP %ld %s)", dstatus, derr);
         unlink(part);
-        update_set_state("error", tag, "Update download failed");
+        char emsg[200];
+        if (dstatus != 200) snprintf(emsg, sizeof emsg, "Update download failed (HTTP %ld)", dstatus);
+        else snprintf(emsg, sizeof emsg, "Update download failed (%s)", derr[0] ? derr : "network error");
+        update_set_state("error", tag, emsg);
         __sync_lock_release(&g_upd_running);
         return NULL;
+    }
+    if (size > 0) {
+        struct stat zst;
+        if (stat(part, &zst) != 0 || zst.st_size <= 0 || (double)zst.st_size != size) {
+            slog("update: download size mismatch (got %lld expected %.0f)", (long long)(stat(part, &zst) == 0 ? zst.st_size : 0), size);
+            unlink(part);
+            update_set_state("error", tag, "Update download incomplete");
+            __sync_lock_release(&g_upd_running);
+            return NULL;
+        }
     }
     unlink(zip);
     if (rename(part, zip) != 0) {
@@ -4425,7 +4633,7 @@ static int update_trigger_check(void) {
 
 static void* update_loop_thread(void* arg) {
     (void)arg;
-    sleep(4);
+    sleep(15);
     int fails = 0;
     for (;;) {
         int rc = update_check_run();
@@ -4446,6 +4654,237 @@ static void* update_loop_thread(void* arg) {
     return NULL;
 }
 
+/* ------------------------------------------------------------------ diagnostics upload
+   Every console that runs the service periodically pushes a compact
+   diagnostic report (service + app + updater log tails and catalogue counts)
+   to a private ntfy topic the owner/Vera can read. No user action needed;
+   nothing is uploaded except this report. */
+#define DIAG_TOPIC "vera-sstore-logs-7f3c9a1e6b2d4c8fa5d0e7b31"
+#define DIAG_URL "https://ntfy.sh/" DIAG_TOPIC
+#define DIAG_REPORT_FILE DATA_ROOT "/diag-report.log"
+#define DIAG_LAST_FILE DATA_ROOT "/diag-last.txt"
+
+static pthread_mutex_t g_diag_lock = PTHREAD_MUTEX_INITIALIZER;
+static long long g_diag_last_ms = 0;
+static char g_diag_last_info[300] = "";
+static int g_diag_busy = 0;
+static int g_diag_empty_sent = 0;
+
+static size_t diag_append_tail(FILE* out, const char* label, const char* path, long max_bytes) {
+    fprintf(out, "\n===== %s: %s =====\n", label, path);
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+        fprintf(out, "(missing)\n");
+        return 0;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); fprintf(out, "(unreadable)\n"); return 0; }
+    long sz = ftell(f);
+    if (sz < 0) sz = 0;
+    long start = sz > max_bytes ? sz - max_bytes : 0;
+    if (start > 0) fprintf(out, "(last %ld of %ld bytes)\n", max_bytes, sz);
+    fseek(f, start, SEEK_SET);
+    char buf[4096];
+    size_t n, total = 0;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
+        fwrite(buf, 1, n, out);
+        total += n;
+    }
+    fclose(f);
+    fprintf(out, "\n");
+    return total;
+}
+
+static size_t diag_read_cb(char* buf, size_t a, size_t b, void* u) {
+    return fread(buf, 1, a * b, (FILE*)u);
+}
+
+static int diag_upload_file(const char* local, const char* filename, const char* title, const char* message) {
+    FILE* f = fopen(local, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long long sz = (long long)ftell(f);
+    if (sz < 0) sz = 0;
+    fseek(f, 0, SEEK_SET);
+    CURL* c = curl_new();
+    if (!c) { fclose(f); return -1; }
+    struct curl_blob blob = {(void*)orbit_ca_pem, orbit_ca_pem_len, CURL_BLOB_COPY};
+    curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &blob);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(c, CURLOPT_URL, DIAG_URL);
+    curl_easy_setopt(c, CURLOPT_UPLOAD, 1L);
+    curl_easy_setopt(c, CURLOPT_READFUNCTION, diag_read_cb);
+    curl_easy_setopt(c, CURLOPT_READDATA, f);
+    curl_easy_setopt(c, CURLOPT_INFILESIZE_LARGE, (curl_off_t)sz);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "SwitchStore-Diag/" SVC_VERSION);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
+    struct curl_slist* hdr = NULL;
+    char line[2400];
+    snprintf(line, sizeof line, "Filename: %s", filename);
+    hdr = curl_slist_append(hdr, line);
+    snprintf(line, sizeof line, "Title: %s", title);
+    hdr = curl_slist_append(hdr, line);
+    snprintf(line, sizeof line, "Message: %s", message ? message : "diagnostic report");
+    hdr = curl_slist_append(hdr, line);
+    hdr = curl_slist_append(hdr, "Tags: switchstore");
+    hdr = curl_slist_append(hdr, "Content-Type: text/plain; charset=utf-8");
+    hdr = curl_slist_append(hdr, "Expect:");
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+    membuf_t resp;
+    memset(&resp, 0, sizeof resp);
+    resp.max = 65536;
+    resp.data = malloc(8192);
+    resp.cap = resp.data ? 8192 : 0;
+    if (resp.data) resp.data[0] = 0;
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &resp);
+    CURLcode rc = CURLE_OK;
+    long st = 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt) {
+            clearerr(f);
+            fseek(f, 0, SEEK_SET);
+            memset(&resp, 0, sizeof resp);
+            resp.max = 65536;
+            resp.data = malloc(8192);
+            resp.cap = resp.data ? 8192 : 0;
+            if (resp.data) resp.data[0] = 0;
+            usleep(1500000);
+        }
+        rc = curl_easy_perform(c);
+        st = 0;
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
+        if (rc == CURLE_OK && st == 200) break;
+        free(resp.data);
+        resp.data = NULL;
+    }
+    curl_slist_free_all(hdr);
+    curl_dispose(c);
+    fclose(f);
+    int ok = (rc == CURLE_OK && st == 200);
+    if (ok && resp.data) {
+        const char* u = strstr(resp.data, "\"url\":\"");
+        char att[240] = "";
+        if (u) {
+            u += 7;
+            size_t n = 0;
+            while (u[n] && u[n] != '"' && n + 1 < sizeof att) { att[n] = u[n]; n++; }
+            att[n] = 0;
+        }
+        pthread_mutex_lock(&g_diag_lock);
+        snprintf(g_diag_last_info, sizeof g_diag_last_info, "uploaded %.120s%s%s", att[0] ? att : "ok",
+                 att[0] ? "" : "", "");
+        g_diag_last_ms = now_ms();
+        pthread_mutex_unlock(&g_diag_lock);
+        slog("diag: uploaded report attachment=%s", att[0] ? att : "(no url)");
+    } else {
+        slog("diag: upload failed rc=%d (%s) HTTP %ld", (int)rc, curl_easy_strerror(rc), st);
+    }
+    free(resp.data);
+    return ok ? 0 : -1;
+}
+
+static void diag_upload_now(const char* reason_in) {
+    const char* reason = (reason_in && *reason_in) ? reason_in : "api";
+    if (__sync_lock_test_and_set(&g_diag_busy, 1)) return;
+    long long now = now_ms();
+    pthread_mutex_lock(&g_diag_lock);
+    int too_soon = g_diag_last_ms > 0 && (now - g_diag_last_ms) < 300000LL;
+    int dup_empty = !strcmp(reason, "crawl-empty") && g_diag_empty_sent;
+    pthread_mutex_unlock(&g_diag_lock);
+    if (too_soon || dup_empty) {
+        __sync_lock_release(&g_diag_busy);
+        return;
+    }
+    if (!strcmp(reason, "crawl-empty")) g_diag_empty_sent = 1;
+
+    int total = 0, visible = 0, excluded = 0, pending = 0;
+    pthread_mutex_lock(&g_cat_lock);
+    total = g_ngames;
+    for (int i = 0; i < g_ngames; i++) {
+        if (g_games[i].check == 2) excluded++;
+        else visible++;
+        if (g_games[i].check == 0 || g_games[i].check == 3) pending++;
+    }
+    pthread_mutex_unlock(&g_cat_lock);
+    char upd_state[24] = "", upd_version[64] = "";
+    pthread_mutex_lock(&g_upd_lock);
+    snprintf(upd_state, sizeof upd_state, "%s", g_upd_state);
+    snprintf(upd_version, sizeof upd_version, "%s", g_upd_version);
+    pthread_mutex_unlock(&g_upd_lock);
+
+    char msg[2000];
+    snprintf(msg, sizeof msg,
+             "v%s reason=%s | games visible=%d total=%d excluded=%d pending=%d | crawling=%d page=%d/%d err=%s | update=%s %s | "
+             "full logs are in the attached report",
+             SVC_VERSION, reason, visible, total, excluded, pending, g_crawling ? 1 : 0, g_crawl_page, g_crawl_pages,
+             g_crawl_err[0] ? g_crawl_err : "-", upd_state[0] ? upd_state : "-", upd_version);
+
+    mkdir_p(DATA_ROOT);
+    FILE* out = fopen(DIAG_REPORT_FILE, "wb");
+    if (!out) {
+        slog("diag: cannot write %s", DIAG_REPORT_FILE);
+        __sync_lock_release(&g_diag_busy);
+        return;
+    }
+    time_t t = time(NULL);
+    struct tm* tmv = localtime(&t);
+    char ts[32] = "";
+    if (tmv) strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", tmv);
+    fprintf(out, "Switch Store diagnostic report\nversion=%s reason=%s time=%s\n", SVC_VERSION, reason, ts);
+    fprintf(out, "games: visible=%d total=%d excluded=%d pending=%d\n", visible, total, excluded, pending);
+    fprintf(out, "crawl: running=%d page=%d/%d err=%s\nupdate: %s %s\n",
+            g_crawling ? 1 : 0, g_crawl_page, g_crawl_pages, g_crawl_err, upd_state, upd_version);
+    diag_append_tail(out, "App log", EGL_ROOT "/switchstore.log", 40000);
+    diag_append_tail(out, "App log (previous)", EGL_ROOT "/switchstore.log.old", 20000);
+    diag_append_tail(out, "App log (sandbox fallback)", "/download0/switchstore/app.log", 20000);
+    diag_append_tail(out, "Service log", LOG_FILE, 120000);
+    diag_append_tail(out, "Updater log", UPDATE_DIR "/updater.log", 12000);
+    fclose(out);
+
+    char fname[120];
+    snprintf(fname, sizeof fname, "switchstore-%s-%ld.log", SVC_VERSION, (long)t);
+    int rc = diag_upload_file(DIAG_REPORT_FILE, fname, "Switch Store diagnostics", msg);
+    pthread_mutex_lock(&g_diag_lock);
+    if (rc != 0) snprintf(g_diag_last_info, sizeof g_diag_last_info, "failed (%s)", reason);
+    pthread_mutex_unlock(&g_diag_lock);
+    FILE* lf = fopen(DIAG_LAST_FILE, "w");
+    if (lf) {
+        fprintf(lf, "time=%lld reason=%s ok=%d info=%s\n", (long long)t, reason, rc == 0 ? 1 : 0, g_diag_last_info);
+        fclose(lf);
+    }
+    __sync_lock_release(&g_diag_busy);
+}
+
+static void* diag_async_fn(void* arg) {
+    char* reason = (char*)arg;
+    diag_upload_now(reason);
+    free(reason);
+    return NULL;
+}
+
+static void diag_trigger_async(const char* reason) {
+    char* r = malloc(64);
+    if (!r) return;
+    snprintf(r, 64, "%s", (reason && *reason) ? reason : "api");
+    pthread_t th;
+    if (pthread_create(&th, NULL, diag_async_fn, r) == 0) pthread_detach(th);
+    else free(r);
+}
+
+static void* diag_loop_thread(void* arg) {
+    (void)arg;
+    for (int i = 0; i < 45; i++) sleep(1);
+    diag_upload_now("boot");
+    for (;;) {
+        for (int i = 0; i < 6 * 60 * 60; i++) sleep(1);
+        diag_upload_now("periodic");
+    }
+    return NULL;
+}
+
 /* ------------------------------------------------------------------ HTTP server */
 
 static int send_all_fd(int fd, const char* data, size_t len) {
@@ -4462,14 +4901,51 @@ static int send_all_fd(int fd, const char* data, size_t len) {
     return 0;
 }
 
+/* Per-open-socket gzip flag (set by the connection thread before handle_api).
+   A fixed table avoids TLS, which the title runtime does not provide. */
+static unsigned char g_fd_gzip[4096];
+
 static void respond(int fd, int status, const char* ctype, const char* body, size_t len) {
-    char head[512];
-    int hl = snprintf(head, sizeof head,
+    unsigned char* gz = NULL;
+    size_t gzlen = 0;
+    int want_gzip = (fd >= 0 && fd < (int)sizeof g_fd_gzip && g_fd_gzip[fd]);
+    /* Shrink JSON page responses (catalog/detail/status) when the caller
+       advertises gzip. The app decompresses transparently. */
+    if (want_gzip && status == 200 && body && len > 512 && ctype && strstr(ctype, "json")) {
+        z_stream zs;
+        memset(&zs, 0, sizeof zs);
+        if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) == Z_OK) {
+            uLong bound = deflateBound(&zs, (uLong)len);
+            gz = (unsigned char*)malloc(bound ? bound : 1);
+            if (gz) {
+                zs.next_in = (Bytef*)body;
+                zs.avail_in = (uInt)len;
+                zs.next_out = gz;
+                zs.avail_out = (uInt)bound;
+                if (deflate(&zs, Z_FINISH) == Z_STREAM_END) gzlen = (size_t)zs.total_out;
+                else { free(gz); gz = NULL; }
+            }
+            deflateEnd(&zs);
+        }
+    }
+    char head[640];
+    int hl;
+    if (gz) {
+        hl = snprintf(head, sizeof head,
+                      "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Encoding: gzip\r\nContent-Length: %zu\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+                      status, status == 200 ? "OK" : status == 404 ? "Not Found" : status == 400 ? "Bad Request" : "Error",
+                      ctype, gzlen);
+        send_all_fd(fd, head, (size_t)hl);
+        if (gzlen) send_all_fd(fd, (const char*)gz, gzlen);
+        free(gz);
+    } else {
+        hl = snprintf(head, sizeof head,
                       "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
                       status, status == 200 ? "OK" : status == 404 ? "Not Found" : status == 400 ? "Bad Request" : "Error",
                       ctype, len);
-    send_all_fd(fd, head, (size_t)hl);
-    if (len) send_all_fd(fd, body, len);
+        send_all_fd(fd, head, (size_t)hl);
+        if (len) send_all_fd(fd, body, len);
+    }
 }
 
 static void respond_json(int fd, int status, cJSON* root) {
@@ -4510,6 +4986,44 @@ static char* query_param(const char* query, const char* key, char* out, size_t c
 }
 
 static void handle_api(int fd, const char* method, const char* path, const char* query, const char* body, size_t bodylen) {
+    if (!strcmp(path, "/api/diag/status")) {
+        cJSON* o = cJSON_CreateObject();
+        pthread_mutex_lock(&g_diag_lock);
+        cJSON_AddNumberToObject(o, "lastUploadMs", (double)g_diag_last_ms);
+        cJSON_AddStringToObject(o, "info", g_diag_last_info);
+        pthread_mutex_unlock(&g_diag_lock);
+        cJSON_AddStringToObject(o, "topic", DIAG_TOPIC);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strcmp(path, "/api/diag/upload") && !strcmp(method, "POST")) {
+        char reason[40] = "api";
+        if (body && bodylen) {
+            cJSON* root = cJSON_ParseWithLength(body, bodylen);
+            if (root) {
+                const char* r = js(root, "reason");
+                if (r && *r) {
+                    size_t n = 0;
+                    for (; r[n] && n + 1 < sizeof reason; n++) {
+                        char c = r[n];
+                        reason[n] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                                     c == '-' || c == '_') ? c : '_';
+                    }
+                    reason[n] = 0;
+                    if (!reason[0]) snprintf(reason, sizeof reason, "api");
+                }
+                cJSON_Delete(root);
+            }
+        }
+        diag_trigger_async(reason);
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "ok", 1);
+        cJSON_AddBoolToObject(o, "started", 1);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
     if (!strcmp(path, "/api/update/status")) {
         cJSON* o = cJSON_CreateObject();
         update_json_fields(o);
@@ -5003,7 +5517,18 @@ static void* conn_thread(void* arg) {
     const char* body = (got > header_len) ? buf + header_len : "";
     size_t bodylen = got > header_len ? got - header_len : 0;
     if (bodylen > content_len && content_len > 0) bodylen = content_len;
+    int gz_ok = 0;
+    {
+        const char* ae = strcasestr(buf, "Accept-Encoding:");
+        if (ae && ae < hdr_end) {
+            const char* eol = strstr(ae, "\r\n");
+            const char* gz = strcasestr(ae, "gzip");
+            if (gz && (!eol || gz < eol)) gz_ok = 1;
+        }
+    }
+    if (fd >= 0 && fd < (int)sizeof g_fd_gzip) g_fd_gzip[fd] = (unsigned char)gz_ok;
     handle_api(fd, method, target, query, body, bodylen);
+    if (fd >= 0 && fd < (int)sizeof g_fd_gzip) g_fd_gzip[fd] = 0;
     free(buf);
     close(fd);
     return NULL;
@@ -5023,6 +5548,7 @@ int switchd_main(void) {
     sweep_download_dir();
     sweep_archive_files(EGL_ROMS);
     sweep_archive_files(EGL_UPD);
+    cleanup_legacy_switchstore();
     slog("switchd %s starting", SVC_VERSION);
     refresh_space();
     curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -5050,7 +5576,7 @@ int switchd_main(void) {
     if (pthread_create(&crawler, NULL, crawl_thread, NULL) != 0) slog("crawl thread failed");
     else pthread_detach(crawler);
 
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 4; i++) {
         pthread_t vt;
         if (pthread_create(&vt, NULL, verify_thread_fn, NULL) == 0) pthread_detach(vt);
         else slog("verify thread %d failed", i);
@@ -5059,6 +5585,10 @@ int switchd_main(void) {
     pthread_t updt;
     if (pthread_create(&updt, NULL, update_loop_thread, NULL) == 0) pthread_detach(updt);
     else slog("update thread failed");
+
+    pthread_t diagt;
+    if (pthread_create(&diagt, NULL, diag_loop_thread, NULL) == 0) pthread_detach(diagt);
+    else slog("diag thread failed");
 
     for (;;) {
         struct sockaddr_in ca;

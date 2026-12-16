@@ -35,7 +35,7 @@
 #include "browser_dialog.h"
 #include "audio.h"
 
-#define APP_VERSION "2.9.6"
+#define APP_VERSION "2.9.7"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is
@@ -161,7 +161,8 @@ typedef struct { char name[200]; long long size; } egl_entry_t;
 
 typedef enum {
     J_NONE = 0, J_STATUS, J_CATS, J_CATALOG, J_COVER, J_DETAIL, J_START_DL, J_START_TEST, J_JOB, J_JOBS,
-    J_CANCEL, J_PAUSE, J_RESUME, J_OPENED, J_START_SVC, J_STOP_SVC, J_LIB, J_APPLY_UPD, J_UPD_CHECK, J_UPD_INSTALL
+    J_CANCEL, J_PAUSE, J_RESUME, J_OPENED, J_START_SVC, J_STOP_SVC, J_LIB, J_APPLY_UPD, J_UPD_CHECK, J_UPD_INSTALL,
+    J_DIAG
 } jkind_t;
 
 typedef struct job {
@@ -367,7 +368,15 @@ typedef struct {
 } app_t;
 
 static app_t app;
-static job_t* g_job = NULL;
+static job_t* g_job = NULL;        /* foreground request: catalog/detail/start/update/control */
+static job_t* g_status_job = NULL; /* background pollers never starve the UI request slot */
+static job_t* g_cover_job = NULL;
+static job_t* g_jobs_job = NULL;
+static job_t* g_lib_job = NULL;
+static job_t* g_jobpoll_job = NULL;
+static job_t* g_diag_job = NULL;
+static int g_diag_ready_sent = 0;
+static int g_diag_error_sent = 0;
 static volatile int g_running = 1;
 static int g_catalog_shown = -1; /* total reported by the last loaded catalogue page */
 
@@ -653,6 +662,7 @@ static void cover_mark_bad(int media) {
 /* ------------------------------------------------------------------ workers */
 
 static int start_job(job_t* j);
+static void request_diag_upload(const char* reason);
 
 static int thread_main(void* arg) {
     job_t* j = (job_t*)arg;
@@ -1012,24 +1022,35 @@ static int thread_main(void* arg) {
             j->ok = ok;
             if (!ok && !j->err[0]) snprintf(j->err, sizeof j->err, "service refused the update install");
         }
+    } else if (j->kind == J_DIAG) {
+        snprintf(url, sizeof url, "%s/api/diag/upload", SERVICE_BASE);
+        char body[200];
+        snprintf(body, sizeof body, "{\"reason\":\"%s\"}", j->s2[0] ? j->s2 : "app");
+        if (http_request("POST", url, NULL, body, &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
+        else {
+            j->ok = r.status == 200;
+            http_resp_free(&r);
+        }
     }
     __sync_synchronize();
     j->done = 1;
     return 0;
 }
 
-static int start_job(job_t* j) {
-    if (g_job) { free(j); return 0; }
+static int start_job_slot(job_t** slot, job_t* j) {
+    if (*slot) { free(j); return 0; }
     j->done = 0;
-    g_job = j;
+    *slot = j;
     SDL_Thread* th = SDL_CreateThreadWithStackSize(thread_main, "job", 512 * 1024, j);
-    if (!th) { logmsg("SDL_CreateThread failed"); g_job = NULL; free(j); return 0; }
+    if (!th) { logmsg("SDL_CreateThread failed"); *slot = NULL; free(j); return 0; }
     /* Threads are joinable by default; without detaching, every request leaks
        a thread handle and after enough requests SDL_CreateThread fails for
        good (the app froze after a few minutes of catalogue/cover requests). */
     SDL_DetachThread(th);
     return 1;
 }
+
+static int start_job(job_t* j) { return start_job_slot(&g_job, j); }
 
 /* ------------------------------------------------------------------ input */
 
@@ -1229,12 +1250,12 @@ static void search_open_overlay(void) {
 }
 
 static void request_status(void) {
-    if (g_job) return;
+    if (g_status_job) return;
     job_t* j = calloc(1, sizeof(job_t));
     if (!j) return;
     j->kind = J_STATUS;
     app.last_status_try = SDL_GetTicks();
-    start_job(j);
+    start_job_slot(&g_status_job, j);
 }
 
 static void request_categories(void) {
@@ -1267,13 +1288,13 @@ static void request_catalog(int offset, int append) {
 }
 
 static void request_cover(int media) {
-    if (g_job || media <= 0 || app.cover_pending_media || cover_is_bad(media)) return;
+    if (g_cover_job || media <= 0 || app.cover_pending_media || cover_is_bad(media)) return;
     job_t* j = calloc(1, sizeof(job_t));
     if (!j) return;
     j->kind = J_COVER;
     j->a = media;
     app.cover_pending_media = media;
-    if (!start_job(j)) app.cover_pending_media = 0;
+    if (!start_job_slot(&g_cover_job, j)) app.cover_pending_media = 0;
 }
 
 static void request_detail(int wp_id) {
@@ -1300,6 +1321,7 @@ static void fail_download_start(const char* msg) {
     snprintf(app.job_err, sizeof app.job_err, "%s", m);
     snprintf(app.d.err, sizeof app.d.err, "%s", m);
     logmsg("download start failed: %s", app.job_err);
+    if (!g_diag_error_sent) { g_diag_error_sent = 1; request_diag_upload("download-start-error"); }
 }
 
 /* The console service lost this job (restarted / slot recycled): stop holding
@@ -1370,12 +1392,12 @@ static void send_start_download(void) {
 }
 
 static void request_job_poll(void) {
-    if (g_job || app.job_id <= 0) return;
+    if (g_jobpoll_job || app.job_id <= 0) return;
     job_t* j = calloc(1, sizeof(job_t));
     if (!j) return;
     j->kind = J_JOB;
     j->a = app.job_id;
-    start_job(j);
+    start_job_slot(&g_jobpoll_job, j);
 }
 
 /* Send one control request (pause/resume/cancel). If another network request
@@ -1432,23 +1454,34 @@ static void request_opened(int job_id) {
 }
 
 static void request_jobs(void) {
-    if (g_job || app.dl_pending) return;
+    if (g_jobs_job || app.dl_pending) return;
     job_t* j = calloc(1, sizeof(job_t));
     if (!j) return;
     j->kind = J_JOBS;
     app.dl_pending = 1;
     app.dl_last_poll = SDL_GetTicks();
-    if (!start_job(j)) app.dl_pending = 0;
+    if (!start_job_slot(&g_jobs_job, j)) app.dl_pending = 0;
 }
 
 static void request_library(void) {
-    if (!app.online || g_job || app.lib_pending) return;
+    if (!app.online || g_lib_job || app.lib_pending) return;
     job_t* j = calloc(1, sizeof(job_t));
     if (!j) return;
     j->kind = J_LIB;
     app.lib_pending = 1;
     app.lib_last_poll = SDL_GetTicks();
-    if (!start_job(j)) app.lib_pending = 0;
+    if (!start_job_slot(&g_lib_job, j)) app.lib_pending = 0;
+}
+
+/* Ask the console service to upload a combined app+service+updater diagnostic
+   report. It runs on its own slot and the service rate-limits uploads. */
+static void request_diag_upload(const char* reason) {
+    if (!app.online || g_diag_job) return;
+    job_t* j = calloc(1, sizeof(job_t));
+    if (!j) return;
+    j->kind = J_DIAG;
+    snprintf(j->s2, sizeof j->s2, "%s", reason ? reason : "app");
+    start_job_slot(&g_diag_job, j);
 }
 
 static void request_apply_update(void) {
@@ -1782,6 +1815,7 @@ static void consume_job(job_t* j) {
             snprintf(app.svc_err, sizeof app.svc_err, "%s", j->err);
             snprintf(app.conn_err, sizeof app.conn_err, "%s", j->err);
             logmsg("service start failed: %s", j->err);
+            if (!g_diag_error_sent) { g_diag_error_sent = 1; request_diag_upload("service-start-error"); }
             try_start_inproc_service();
         }
     } else if (j->kind == J_STOP_SVC) {
@@ -1792,15 +1826,35 @@ static void consume_job(job_t* j) {
         logmsg("service stopped for restart");
     } else if (j->kind == J_CATS) {
         if (j->ok) {
+            int was_loaded = app.cats_loaded;
+            int old_cat_id = -2;
+            int old_ncats = app.ncats;
+            if (was_loaded && app.cat_sel >= 0 && app.cat_sel < app.ncats)
+                old_cat_id = app.cats[app.cat_sel].id;
             app.ncats = j->c_n;
             memcpy(app.cats, j->c_cats, sizeof(category_t) * (size_t)j->c_n);
             app.cats_loaded = 1;
-            if (app.cat_sel >= app.ncats) app.cat_sel = 0;
-            /* auto-refresh shouldn't yank the cursor back to the first tile */
-            if (app.screen == SCR_CATALOG && app.n > 0 && app.sel >= 0 && app.sel < app.n)
-                app.reload_keep_id = app.items[app.sel].id;
-            trigger_catalog_reload();
-            logmsg("categories loaded: %d", app.ncats);
+            int sel = 0;
+            if (was_loaded && old_cat_id != -2) {
+                sel = -1;
+                for (int i = 0; i < app.ncats; i++)
+                    if (app.cats[i].id == old_cat_id) { sel = i; break; }
+                if (sel < 0) sel = 0;
+            }
+            app.cat_sel = sel;
+            int cat_changed = was_loaded && old_cat_id != -2 && app.cats[app.cat_sel].id != old_cat_id;
+            int need_initial = (app.gen_loaded != app.gen);
+            int need_empty = (app.n == 0 && app.screen == SCR_CATALOG);
+            /* Counts updating while the background crawl/verify runs must not
+               wipe the grid the user is browsing: only reload when the list
+               really has nothing to show yet (or the category disappeared). */
+            if (!was_loaded || cat_changed || need_initial || need_empty) {
+                if (app.screen == SCR_CATALOG && app.n > 0 && app.sel >= 0 && app.sel < app.n)
+                    app.reload_keep_id = app.items[app.sel].id;
+                trigger_catalog_reload();
+            }
+            if (!was_loaded || old_ncats != app.ncats)
+                logmsg("categories loaded: %d", app.ncats);
         } else {
             logmsg("categories failed: %s", j->err);
         }
@@ -1838,6 +1892,7 @@ static void consume_job(job_t* j) {
                 logmsg("catalog: n=%d total=%d cat=%d", app.n, app.total, app.cat_sel);
             } else {
                 snprintf(app.cat_err, sizeof app.cat_err, "%s", j->err);
+                if (!g_diag_error_sent) { g_diag_error_sent = 1; request_diag_upload("catalog-error"); }
             }
         }
     } else if (j->kind == J_COVER) {
@@ -1873,6 +1928,7 @@ static void consume_job(job_t* j) {
                 app.d.err[0] = 0;
                 snprintf(app.d.err, sizeof app.d.err, "%s", j->err);
                 app.d.nopts = 0;
+                if (!g_diag_error_sent) { g_diag_error_sent = 1; request_diag_upload("detail-error"); }
             }
         }
     } else if (j->kind == J_START_DL || j->kind == J_START_TEST) {
@@ -2068,7 +2124,11 @@ static void consume_job(job_t* j) {
             snprintf(app.upd_action_err, sizeof app.upd_action_err, "%s",
                      j->err[0] ? j->err : "install request failed");
             logmsg("update: install request failed: %s", j->err);
+            request_diag_upload("update-error");
         }
+    } else if (j->kind == J_DIAG) {
+        if (j->ok) logmsg("diagnostics upload requested (%s)", j->s2[0] ? j->s2 : "app");
+        else logmsg("diagnostics upload request failed: %s", j->err);
     }
 }
 
@@ -3592,7 +3652,7 @@ static void start_job_for_selected_option(void) {
 
 static void handle_catalog_input(void) {
     if (!app.online) {
-        if (g_hits[PB_A] && !g_job) request_status();
+        if (g_hits[PB_A] && !g_status_job) request_status();
         if (g_hits[PB_START]) { open_library(); }
         if (g_hits[PB_X]) { app.screen = SCR_DOWNLOADS; app.dl_last_poll = 0; }
         return;
@@ -3865,7 +3925,7 @@ static void update_download_flow(void) {
     unsigned int now = SDL_GetTicks();
     int in_browser = app.job_state[0] && !strcmp(app.job_state, "browser");
 
-    if (app.job_id > 0 && !job_terminal(app.job_state) && !g_job) {
+    if (app.job_id > 0 && !job_terminal(app.job_state) && !g_jobpoll_job) {
         if (now - app.job_last_poll > 450) {
             app.job_last_poll = now;
             request_job_poll();
@@ -3938,7 +3998,7 @@ static void update_download_flow(void) {
 }
 
 static void update_cover_prefetch(void) {
-    if (!app.online || g_job || app.cover_pending_media || job_active_now()) return;
+    if (!app.online || g_cover_job || app.cover_pending_media || job_active_now()) return;
     if (app.screen == SCR_DETAIL) {
         if (app.d.media > 0 && !cover_find(app.d.media) && !cover_is_bad(app.d.media)) {
             request_cover(app.d.media);
@@ -4015,6 +4075,48 @@ int main(void) {
             consume_job(done_job);
             free(done_job);
         }
+        if (g_status_job && g_status_job->done) {
+            job_t* done_job = g_status_job;
+            g_status_job = NULL;
+            __sync_synchronize();
+            consume_job(done_job);
+            free(done_job);
+        }
+        if (g_cover_job && g_cover_job->done) {
+            job_t* done_job = g_cover_job;
+            g_cover_job = NULL;
+            __sync_synchronize();
+            consume_job(done_job);
+            free(done_job);
+        }
+        if (g_jobs_job && g_jobs_job->done) {
+            job_t* done_job = g_jobs_job;
+            g_jobs_job = NULL;
+            __sync_synchronize();
+            consume_job(done_job);
+            free(done_job);
+        }
+        if (g_lib_job && g_lib_job->done) {
+            job_t* done_job = g_lib_job;
+            g_lib_job = NULL;
+            __sync_synchronize();
+            consume_job(done_job);
+            free(done_job);
+        }
+        if (g_jobpoll_job && g_jobpoll_job->done) {
+            job_t* done_job = g_jobpoll_job;
+            g_jobpoll_job = NULL;
+            __sync_synchronize();
+            consume_job(done_job);
+            free(done_job);
+        }
+        if (g_diag_job && g_diag_job->done) {
+            job_t* done_job = g_diag_job;
+            g_diag_job = NULL;
+            __sync_synchronize();
+            consume_job(done_job);
+            free(done_job);
+        }
 
         /* ---- queued pause/resume/cancel actions ---- */
         while (!g_job && app.ctl_q_head != app.ctl_q_tail) {
@@ -4070,7 +4172,7 @@ int main(void) {
         }
 
         /* ---- service heartbeat + auto start ---- */
-        if (!g_job) {
+        if (!g_status_job) {
             int upd_polling = app.upd_prompt_mode == 1 || !strcmp(app.upd_state, "checking") ||
                               !strcmp(app.upd_state, "downloading") || !strcmp(app.upd_state, "extracting");
             unsigned int status_interval = upd_polling ? 700u : (app.online ? 4000u : 2200u);
@@ -4078,6 +4180,12 @@ int main(void) {
                 last_status_ms = now;
                 request_status();
             }
+        }
+        /* one automatic diagnostic report shortly after the app has data, so
+           the owner can see real user logs without anyone pressing anything */
+        if (app.online && app.cats_loaded && !g_diag_ready_sent) {
+            g_diag_ready_sent = 1;
+            request_diag_upload("app-ready");
         }
         /* if the service is down, push the bundled service to elfldr */
         if (!g_job && app.online == 0 && app.status_fails >= 1 && !app.force_inproc &&
@@ -4143,7 +4251,7 @@ int main(void) {
         }
 
         /* ---- downloads list poll (feeds the Downloads tab + window) ---- */
-        if (app.online && !g_job && !app.dl_pending) {
+        if (app.online && !app.dl_pending) {
             unsigned int dl_interval = app.screen == SCR_DOWNLOADS
                                            ? 700u
                                            : ((app.ndl_active > 0 || job_active_now()) ? 1200u : 6000u);
@@ -4151,7 +4259,7 @@ int main(void) {
         }
 
         /* ---- library listing (authoritative scan done by the service) ---- */
-        if (app.online && !g_job && !app.lib_pending) {
+        if (app.online && !app.lib_pending) {
             int due = app.lib_last_poll == 0;
             if (app.screen == SCR_LIBRARY && now - app.lib_last_poll >= 1500) due = 1;
             if (due) request_library();
