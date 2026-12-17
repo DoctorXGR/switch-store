@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.9.10-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.9.11-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99422-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -46,6 +46,28 @@ pages and files you ask it to, on your own network.
 
 ## Native PS5 app (`native/`)
 
+> **v2.9.11 - rebuilt Library tab (navigate + delete) and a fuller catalogue grid.**
+> - **Library is now a proper navigable list with delete.** L1/R1 or left/right
+>   switches between **Games** and **Updates & DLC**; D-pad moves the selection
+>   (L2/R2 pages through the list), the list scrolls with a position rail, and
+>   each row shows the file size next to a total for the section. **Cross** on
+>   a file opens a confirmation prompt (**Circle** keeps it); confirming asks
+>   the console service to delete it from `/data/eglantineps5/roms` or
+>   `/data/eglantineps5/updates`. The service refuses to delete while an unpack
+>   is writing those folders, rejects path-traversal names, and clears the
+>   game's **IN EGLANTINE** marker (catalogue dot, badge, Library count) once
+>   no file mapped to it is left on disk. A short "Deleted / Could not delete"
+>   note shows next to the section tabs for 5 seconds.
+> - **The whole catalogue is reachable in the grid.** Pages are 60 games (was
+>   36) and the app keeps up to 8,192 loaded (was 360), fetching the next page
+>   when the cursor is within 18 items of the end so scrolling past a page seam
+>   no longer stalls; the subheader says how many are loaded so far.
+> - **Catalogue polish:** covers fade in over ~240 ms, the selected game's cover
+>   washes the catalogue backdrop and the focused tile lifts off the grid with a
+>   soft shadow, a slim scroll rail shows position in the list and how much is
+>   loaded, the active category gets a red tick, and Library / Downloads /
+>   detail headers carry the Switch-red accent bar.
+>
 > **v2.9.10 - FileKeeper share-link 404 fixed.**
 > Built from the diagnostic reports of user consoles running 2.9.9:
 > - **FileKeeper links resolve again.** FileKeeper now 302s share links to
@@ -460,17 +482,25 @@ pages and files you ask it to, on your own network.
 
 ### Controls (DualSense)
 
-| Input | Catalogue | Game detail | Downloads | Active job |
-| --- | --- | --- | --- | --- |
-| D-pad / left stick | move | move between download options | select / scroll jobs | – |
-| L2 / R2 | jump a row | – | – | – |
-| Cross | open game | start download; resume when paused | pause / resume selected job | resume when paused |
-| Circle | – | back, or cancel the active job while it runs | back | cancel job |
-| Square | Downloads window | Downloads window | cancel selected job | Downloads window |
-| L1 / R1 | previous / next category | – | – | – |
-| Triangle | cycle sort (A→Z · Z→A · NEWEST) | – | – | – |
-| Options | Library (Eglantine files) | Library | Library | Library |
-| L3 (left stick click) | Search (on-screen keyboard) | – | – | – |
+| Input | Catalogue | Game detail | Downloads | Library | Active job |
+| --- | --- | --- | --- | --- | --- |
+| D-pad / left stick | move | move between download options | select / scroll jobs | select / scroll files | – |
+| L2 / R2 | jump a row | – | – | page the list | – |
+| Cross | open game | start download; resume when paused | pause / resume selected job | delete selected file (asks first) | resume when paused |
+| Circle | – | back, or cancel the active job while it runs | back | back, or keep the file in the delete prompt | cancel job |
+| Square | Downloads window | Downloads window | cancel selected job | Downloads window | Downloads window |
+| L1 / R1 (or left / right) | previous / next category | – | – | Games / Updates & DLC | – |
+| Triangle | cycle sort (A→Z · Z→A · NEWEST) | – | – | – | – |
+| Options | Library (Eglantine files) | Library | Library | Store (catalogue) | Library |
+| L3 (left stick click) | Search (on-screen keyboard) | – | – | – | – |
+
+**Library tab:** L1/R1 or left/right switches between the **Games**
+(`/data/eglantineps5/roms`) and **Updates & DLC**
+(`/data/eglantineps5/updates`) sections, D-pad scrolls the selected row and
+L2/R2 jumps a page. Cross on a file opens a confirmation prompt - Cross
+deletes it through the console service, Circle keeps it. Deleting removes the
+file from the Eglantine folder and clears the game's *In Eglantine* markers
+when no mapped file for it remains.
 
 Search overlay: D-pad moves over the on-screen keys, Cross selects, Square
 deletes the last character, Triangle adds a space, Circle closes. A USB or
@@ -572,6 +602,21 @@ GET /assets/romm/resources/covers/<file>
 ---
 
 ## What is verified, and what is not
+
+Host-verified for v2.9.11 (same `switchd.c` built on the host with gcc, fake
+Eglantine folders):
+
+- `POST /api/library/delete` deletes a file from `roms/` or `updates/` (200 +
+  freed bytes); `../` in the name → 400, bad JSON → 400, missing file → 404.
+- The file map (`/data/switchstore/library-files.tsv`) is pruned on delete and
+  `installed` drops only when a game's last mapped file is gone: deleting one
+  of Game + Update kept `installed 2` (game still had the update; a legacy
+  `library.tsv` entry without a map is preserved), deleting the other dropped
+  the mapped game (`installed 1`).
+- Unicode filenames delete cleanly; the app and service v2.9.11 build clean
+  with the PS5 payload SDK (eboot.bin integrity valid).
+- Not yet run on a console: the rebuilt Library screen layout and the delete
+  confirmation prompt are build-verified only.
 
 Verified on a real PS5 (firmware 13.60):
 

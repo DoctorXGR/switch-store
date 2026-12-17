@@ -36,7 +36,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.10"
+#define SVC_VERSION "2.9.11"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -2109,6 +2109,171 @@ static int is_installed(int wp_id) {
         if (g_installed_ids[i] == wp_id) { yes = 1; break; }
     pthread_mutex_unlock(&g_lib_lock);
     return yes;
+}
+
+/* ---- library file map -------------------------------------------------------
+   Every successful unpack records which files it added to the Eglantine folder
+   (LIB_FILES: wp_id<TAB>roms|updates<TAB>filename). Deleting a file in the
+   app's Library tab then prunes the map and drops the "in Eglantine" marker of
+   any game that has no mapped files left on disk, so the catalogue badges and
+   the Library tab count stay honest. Lines without a mapping (library.tsv from
+   older builds) are left alone - they were never mapped. */
+
+static const char* lib_dir_token(const char* dest_dir) {
+    return strcmp(dest_dir, EGL_UPD) == 0 ? "updates" : "roms";
+}
+
+static const char* lib_dir_path(const char* token) {
+    return strcmp(token, "updates") == 0 ? EGL_UPD : EGL_ROMS;
+}
+
+static int lib_scan_names(const char* dir, char (*out)[200], int max) {
+    int n = 0;
+    DIR* d = opendir(dir);
+    if (!d) return 0;
+    struct dirent* e;
+    while ((e = readdir(d)) && n < max) {
+        if (e->d_name[0] == '.') continue;
+        char p[700];
+        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        snprintf(out[n], 200, "%s", e->d_name);
+        n++;
+    }
+    closedir(d);
+    return n;
+}
+
+static void lib_map_add(int wp_id, const char* token, const char* name) {
+    if (wp_id <= 0 || !token || !name || !*name) return;
+    size_t tl = strlen(token), nl = strlen(name);
+    if (!tl || !nl || nl > 190 || strchr(name, '\n') || strchr(name, '\r') || strchr(name, '\t')) return;
+    /* already mapped (re-download / overwrite) - keep one line */
+    FILE* r = fopen(LIB_FILES, "r");
+    if (r) {
+        char line[600];
+        while (fgets(line, sizeof line, r)) {
+            if (atoi(line) != wp_id) continue;
+            char* t1 = strchr(line, '\t');
+            if (!t1) continue;
+            char* t2 = strchr(t1 + 1, '\t');
+            if (!t2) continue;
+            if ((size_t)(t2 - (t1 + 1)) != tl || strncmp(t1 + 1, token, tl) != 0) continue;
+            char* fn = t2 + 1;
+            size_t fl = strlen(fn);
+            while (fl && (fn[fl - 1] == '\n' || fn[fl - 1] == '\r')) fn[--fl] = 0;
+            if (strlen(fn) == nl && !strncmp(fn, name, nl)) { fclose(r); return; }
+        }
+        fclose(r);
+    }
+    FILE* f = fopen(LIB_FILES, "a");
+    if (f) {
+        fprintf(f, "%d\t%s\t%s\n", wp_id, token, name);
+        fclose(f);
+    }
+}
+
+/* Map every file that appeared in dest_dir during this job to its wp_id. */
+static void lib_record_new_files(int wp_id, const char* dest_dir, char (*before)[200], int before_n) {
+    enum { SNAP_MAX = 512 };
+    char (*now)[200] = calloc(SNAP_MAX, 200);
+    if (!now) return;
+    int n = lib_scan_names(dest_dir, now, SNAP_MAX);
+    const char* token = lib_dir_token(dest_dir);
+    for (int i = 0; i < n; i++) {
+        int existed = 0;
+        for (int k = 0; k < before_n; k++)
+            if (!strcmp(before[k], now[i])) { existed = 1; break; }
+        if (!existed) lib_map_add(wp_id, token, now[i]);
+    }
+    free(now);
+}
+
+/* Clean up after a Library delete (file already unlinked). Removes the deleted
+   file from the map, prunes missing files from it, then rewrites library.tsv
+   without entries whose mapped files are all gone and reloads installed state. */
+static void lib_after_delete(const char* token, const char* name) {
+    enum { ID_MAX = 1024 };
+    int* mapped = calloc(ID_MAX, sizeof(int));
+    int* alive = calloc(ID_MAX, sizeof(int));
+    int n_mapped = 0, n_alive = 0;
+    if (!mapped || !alive) { free(mapped); free(alive); return; }
+
+    char tmp[512];
+    snprintf(tmp, sizeof tmp, "%s.tmp", LIB_FILES);
+    FILE* in = fopen(LIB_FILES, "r");
+    FILE* out = fopen(tmp, "w");
+    if (out) {
+        if (in) {
+            char line[600];
+            while (fgets(line, sizeof line, in)) {
+                int id = atoi(line);
+                char* t1 = strchr(line, '\t');
+                char* t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+                if (id <= 0 || !t1 || !t2) continue;
+                size_t tl = (size_t)(t2 - (t1 + 1));
+                char dtoken[24];
+                if (tl >= sizeof dtoken) continue;
+                memcpy(dtoken, t1 + 1, tl);
+                dtoken[tl] = 0;
+                if (strcmp(dtoken, "roms") && strcmp(dtoken, "updates")) continue;
+                char* fn = t2 + 1;
+                size_t fl = strlen(fn);
+                while (fl && (fn[fl - 1] == '\n' || fn[fl - 1] == '\r')) fn[--fl] = 0;
+                if (!fl) continue;
+                int seen = 0;
+                for (int i = 0; i < n_mapped; i++)
+                    if (mapped[i] == id) { seen = 1; break; }
+                if (!seen && n_mapped < ID_MAX) mapped[n_mapped++] = id;
+                if (!strcmp(dtoken, token) && !strcmp(fn, name)) continue;
+                char p[700];
+                snprintf(p, sizeof p, "%s/%s", lib_dir_path(dtoken), fn);
+                struct stat st;
+                if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+                fprintf(out, "%d\t%s\t%s\n", id, dtoken, fn);
+                seen = 0;
+                for (int i = 0; i < n_alive; i++)
+                    if (alive[i] == id) { seen = 1; break; }
+                if (!seen && n_alive < ID_MAX) alive[n_alive++] = id;
+            }
+        }
+        fclose(out);
+        if (in) fclose(in);
+        rename(tmp, LIB_FILES);
+    } else if (in) {
+        fclose(in);
+    }
+
+    /* rewrite library.tsv: keep entries that still have mapped files on disk or
+       were never mapped (legacy lines from builds before the file map existed) */
+    snprintf(tmp, sizeof tmp, "%s.tmp", LIB_FILE);
+    in = fopen(LIB_FILE, "r");
+    out = fopen(tmp, "w");
+    if (out) {
+        if (in) {
+            char line[512];
+            while (fgets(line, sizeof line, in)) {
+                int id = atoi(line);
+                if (id <= 0) continue;
+                int was_mapped = 0, still_alive = 0;
+                for (int i = 0; i < n_mapped; i++)
+                    if (mapped[i] == id) { was_mapped = 1; break; }
+                for (int i = 0; i < n_alive; i++)
+                    if (alive[i] == id) { still_alive = 1; break; }
+                if (was_mapped && !still_alive) continue;
+                fputs(line, out);
+            }
+        }
+        fclose(out);
+        if (in) fclose(in);
+        rename(tmp, LIB_FILE);
+    } else if (in) {
+        fclose(in);
+    }
+    free(mapped);
+    free(alive);
+    load_library();
 }
 
 /* ------------------------------------------------------------------ covers */
@@ -4250,17 +4415,24 @@ static void* job_thread_main(void* arg) {
     pthread_mutex_unlock(&g_jobs_lock);
 
     mkdir_p(dest_dir);
+    /* remember what is already in the folder so only this job's new files get
+       mapped to its wp id (Library delete / installed bookkeeping) */
+    enum { PRE_MAX = 512 };
+    char (*before)[200] = calloc(PRE_MAX, 200);
+    int before_n = before ? lib_scan_names(dest_dir, before, PRE_MAX) : 0;
     /* A direct .nsp/.xci/.nsz/.nup download is not an archive: move it as-is. */
     if (is_rom_file(saved)) {
         char dest[760];
         snprintf(dest, sizeof dest, "%s/%s", dest_dir, saved);
         if (move_file(archive_path, dest) != 0) {
+            free(before);
             cleanup_download_files(job_id, saved);
             job_fail(j, "could not move the game into its Eglantine folder");
             return NULL;
         }
         cleanup_download_files(job_id, saved);
         slog("job %d: moved %s -> %s", job_id, saved, dest);
+        lib_map_add(j->wp_id, lib_dir_token(dest_dir), saved);
     } else {
         extract_req_t ex;
         memset(&ex, 0, sizeof ex);
@@ -4275,12 +4447,15 @@ static void* job_thread_main(void* arg) {
         cleanup_download_files(job_id, saved);
         j->dialog_opened = 0;
         if (rc != 0) {
+            free(before);
             if (j->cancel) job_fail(j, "cancelled");
             else job_fail(j, ex.err[0] ? ex.err : "extraction failed");
             return NULL;
         }
         slog("job %d: unpacked %s -> %s", job_id, saved, dest_dir);
+        if (before) lib_record_new_files(j->wp_id, dest_dir, before, before_n);
     }
+    free(before);
     add_library_entry(j->wp_id, j->title);
     pthread_mutex_lock(&g_jobs_lock);
     j->state = JS_DONE;
@@ -4716,7 +4891,7 @@ static void update_html_to_text(const char* html, char* out, size_t cap) {
     out[o] = 0;
 }
 
-/* First entry of releases.atom: <entry>…/releases/tag/vX.Y.Z…<content>notes */
+/* First entry of releases.atom: <entry>β€¦/releases/tag/vX.Y.Zβ€¦<content>notes */
 static int update_parse_atom(const char* body, char* tag, size_t tagcap, char* notes, size_t notescap) {
     tag[0] = 0;
     if (notes && notescap) notes[0] = 0;
@@ -6120,6 +6295,64 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         cJSON_AddBoolToObject(o, "ok", ok);
         respond_json(fd, 200, o);
         cJSON_Delete(o);
+        return;
+    }
+    if (!strcmp(path, "/api/library/delete") && !strcmp(method, "POST")) {
+        /* delete one file from the Eglantine roms/updates folder (Library tab) */
+        cJSON* root = (body && bodylen) ? cJSON_ParseWithLength(body, bodylen) : NULL;
+        if (!root) { respond_err(fd, 400, "bad json"); return; }
+        const char* dir = js(root, "dir");
+        const char* name = js(root, "name");
+        int is_upd = !strcmp(dir, "updates");
+        int dir_ok = !strcmp(dir, "roms") || is_upd;
+        size_t nl = strlen(name);
+        int name_ok = nl > 0 && nl < 200 && strcmp(name, ".") && strcmp(name, "..") &&
+                      !strchr(name, '/') && !strchr(name, '\\');
+        if (!dir_ok || !name_ok) {
+            cJSON_Delete(root);
+            respond_err(fd, 400, "bad library entry");
+            return;
+        }
+        const char* base = is_upd ? EGL_UPD : EGL_ROMS;
+        const char* dtoken = is_upd ? "updates" : "roms";
+        char p[700];
+        snprintf(p, sizeof p, "%s/%s", base, name);
+        struct stat st;
+        if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) {
+            cJSON_Delete(root);
+            respond_err(fd, 404, "file not found");
+            return;
+        }
+        /* never pull a file out from under an unpack that is writing this folder */
+        int extracting = 0;
+        pthread_mutex_lock(&g_jobs_lock);
+        for (int i = 0; i < MAX_JOBS; i++)
+            if (g_jobs[i].used && g_jobs[i].state == JS_EXTRACTING) { extracting = 1; break; }
+        pthread_mutex_unlock(&g_jobs_lock);
+        if (extracting) {
+            cJSON_Delete(root);
+            respond_err(fd, 409, "an unpack is in progress - wait for it to finish");
+            return;
+        }
+        long long freed = (long long)st.st_size;
+        if (unlink(p) != 0) {
+            int e = errno;
+            cJSON_Delete(root);
+            char msg[160];
+            snprintf(msg, sizeof msg, "could not delete: %s", strerror(e));
+            respond_err(fd, 500, msg);
+            return;
+        }
+        lib_after_delete(dtoken, name);
+        slog("library: deleted %s (%lld bytes)", p, freed);
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "ok", 1);
+        cJSON_AddStringToObject(o, "name", name);
+        cJSON_AddStringToObject(o, "dir", dtoken);
+        cJSON_AddNumberToObject(o, "freed", (double)freed);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        cJSON_Delete(root);
         return;
     }
     if (!strcmp(path, "/api/library")) {

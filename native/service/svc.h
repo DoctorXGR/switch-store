@@ -25,6 +25,11 @@
 #ifndef LIB_FILE
 #define LIB_FILE DATA_ROOT "/library.tsv"
 #endif
+/* which unpacked Eglantine files belong to which library entry (wp id), so a
+   delete in the Library tab can clear the "on disk" marks when they are gone */
+#ifndef LIB_FILES
+#define LIB_FILES DATA_ROOT "/library-files.tsv"
+#endif
 #ifndef UPDATE_DIR
 #define UPDATE_DIR DATA_ROOT "/update"
 #endif

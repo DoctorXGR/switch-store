@@ -35,7 +35,7 @@
 #include "browser_dialog.h"
 #include "audio.h"
 
-#define APP_VERSION "2.9.10"
+#define APP_VERSION "2.9.11"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is
@@ -62,11 +62,15 @@
 
 #define COLS 6
 #define VIS_ROWS 2
-#define PAGE_SIZE 36
-#define MAX_ITEMS 360
-#define CAT_PAGE_MAX 40
+#define PAGE_SIZE 60
+#define MAX_ITEMS 8192
+#define CAT_PAGE_MAX 60
+/* fetch the next catalogue page while the selection is this close to the end of
+   what is loaded, so scrolling through the whole list never stalls on a seam */
+#define PREFETCH_ITEMS 18
 #define MAX_OPTIONS 16
 #define COVER_CACHE 96
+#define LIB_VIS_ROWS 8 /* library list rows on screen at once */
 
 /* self-update prompt */
 #define UPD_NOTES_MAX 8192
@@ -143,6 +147,7 @@ typedef struct {
     void* tex;
     int w, h;
     unsigned int last_used;
+    unsigned int born; /* SDL ticks when the texture arrived (fade-in) */
 } cover_entry_t;
 
 typedef struct {
@@ -164,8 +169,8 @@ typedef struct { char name[200]; long long size; } egl_entry_t;
 
 typedef enum {
     J_NONE = 0, J_STATUS, J_CATS, J_CATALOG, J_COVER, J_DETAIL, J_START_DL, J_START_TEST, J_JOB, J_JOBS,
-    J_CANCEL, J_PAUSE, J_RESUME, J_OPENED, J_START_SVC, J_STOP_SVC, J_LIB, J_APPLY_UPD, J_UPD_CHECK, J_UPD_INSTALL,
-    J_DIAG
+    J_CANCEL, J_PAUSE, J_RESUME, J_OPENED, J_START_SVC, J_STOP_SVC, J_LIB, J_LIB_DEL, J_APPLY_UPD, J_UPD_CHECK,
+    J_UPD_INSTALL, J_DIAG
 } jkind_t;
 
 typedef struct job {
@@ -321,10 +326,19 @@ typedef struct {
     /* options */
     int opt_sel;
 
-    /* library */
-    int lib_sel;
+    /* library: 0 = Games (roms), 1 = Updates & DLC (updates); one cursor and
+       scroll position per section so switching back remembers where you were */
+    int lib_sec;
+    int lib_sel[2];
+    int lib_top[2];
     int lib_pending;
     unsigned int lib_last_poll;
+    int lib_confirm; /* 0 none, 1 confirm delete, 2 delete request in flight */
+    char lib_del_dir[16];
+    char lib_del_name[200];
+    char lib_note[220]; /* last delete result, shown next to the section tabs */
+    int lib_note_err;
+    unsigned int lib_note_ms;
 
     /* auto-update (service stages, app applies through updater.elf) */
     char upd_state[24], upd_version[64], upd_msg[200];
@@ -644,6 +658,7 @@ static void cover_put(int media, void* tex, int w, int h) {
     app.covers[slot].w = w;
     app.covers[slot].h = h;
     app.covers[slot].last_used = ++app.cover_tick;
+    app.covers[slot].born = SDL_GetTicks() ? SDL_GetTicks() : 1u;
 }
 
 static void cover_clear_all(void) {
@@ -977,6 +992,25 @@ static int thread_main(void* arg) {
                 json_free(root);
                 j->ok = 1;
             }
+        }
+    } else if (j->kind == J_LIB_DEL) {
+        snprintf(url, sizeof url, "%s/api/library/delete", SERVICE_BASE);
+        if (http_request("POST", url, NULL, j->s1, &r, err, sizeof err) != 0) {
+            snprintf(j->err, sizeof j->err, "%s", err);
+        } else {
+            int ok = r.status == 200;
+            int status = (int)r.status;
+            if (r.body) {
+                jval* root = json_parse(r.body);
+                if (root) {
+                    ok = jbool(jget(root, "ok"), ok);
+                    if (!ok) snprintf(j->err, sizeof j->err, "%s", jstr(jget(root, "error"), "service refused the delete"));
+                    json_free(root);
+                }
+            }
+            http_resp_free(&r);
+            j->ok = ok;
+            if (!ok && !j->err[0]) snprintf(j->err, sizeof j->err, "service refused the delete (HTTP %d)", status);
         }
     } else if (j->kind == J_APPLY_UPD) {
         char e[240] = {0};
@@ -1427,7 +1461,7 @@ static void request_job_poll(void) {
 }
 
 /* Send one control request (pause/resume/cancel). If another network request
-   is in flight, remember it and dispatch as soon as that one finishes — the
+   is in flight, remember it and dispatch as soon as that one finishes β€” the
    user's button press must never be silently dropped. */
 static void enqueue_job_ctl(int kind, int id) {
     int next = (app.ctl_q_tail + 1) % 8;
@@ -1497,6 +1531,36 @@ static void request_library(void) {
     app.lib_pending = 1;
     app.lib_last_poll = SDL_GetTicks();
     if (!start_job_slot(&g_lib_job, j)) app.lib_pending = 0;
+}
+
+/* Ask the service to delete the file currently confirmed in the Library tab.
+   Runs on the foreground slot like any other user action; the reply is handled
+   in consume_job (J_LIB_DEL) and the list is refreshed right away. */
+static void request_library_delete(void) {
+    if (g_job || app.lib_confirm != 1) return;
+    job_t* j = calloc(1, sizeof(job_t));
+    if (!j) {
+        snprintf(app.lib_note, sizeof app.lib_note, "Could not delete: out of memory");
+        app.lib_note_err = 1;
+        app.lib_note_ms = SDL_GetTicks();
+        app.lib_confirm = 0;
+        return;
+    }
+    j->kind = J_LIB_DEL;
+    char edir[32], ename[900];
+    json_escape_str(app.lib_del_dir, edir, sizeof edir);
+    json_escape_str(app.lib_del_name, ename, sizeof ename);
+    int bn = snprintf(j->s1, sizeof j->s1, "{\"dir\":\"%s\",\"name\":\"%s\"}", edir, ename);
+    if (bn < 0 || (size_t)bn >= sizeof j->s1) {
+        free(j);
+        snprintf(app.lib_note, sizeof app.lib_note, "Could not delete: filename too long");
+        app.lib_note_err = 1;
+        app.lib_note_ms = SDL_GetTicks();
+        app.lib_confirm = 0;
+        return;
+    }
+    app.lib_confirm = 2; /* request in flight: the overlay ignores input until it answers */
+    if (!start_job(j)) app.lib_confirm = 1;
 }
 
 /* Ask the console service to upload a combined app+service+updater diagnostic
@@ -1822,7 +1886,7 @@ static void consume_job(job_t* j) {
             /* An app update replaces the package on disk, but an elfldr-spawned
                switchd keeps running until it is told to stop, so a fresh app
                could still be talking to the previous service version (and its
-               old download bugs). Restart it once when versions differ — before
+               old download bugs). Restart it once when versions differ β€” before
                anything else starts a request and takes the single job slot. */
             if (j->s_version[0]) snprintf(app.svc_version, sizeof app.svc_version, "%s", j->s_version);
             if (app.svc_version[0] && strcmp(app.svc_version, APP_VERSION) != 0 &&
@@ -1980,7 +2044,7 @@ static void consume_job(job_t* j) {
         if (j->ok && j->new_job_id > 0) {
             app.job_id = j->new_job_id;
             snprintf(app.job_state, sizeof app.job_state, "browser");
-            snprintf(app.job_msg, sizeof app.job_msg, "Starting…");
+            snprintf(app.job_msg, sizeof app.job_msg, "Startingβ€¦");
             app.job_err[0] = 0;
             app.job_browser[0] = 0;
             app.job_saved[0] = 0;
@@ -2122,6 +2186,21 @@ static void consume_job(job_t* j) {
         } else {
             logmsg("library refresh failed: %s", j->err);
         }
+    } else if (j->kind == J_LIB_DEL) {
+        app.lib_confirm = 0;
+        if (j->ok) {
+            snprintf(app.lib_note, sizeof app.lib_note, "Deleted %s", app.lib_del_name);
+            app.lib_note_err = 0;
+            logmsg("library: deleted %s/%s", app.lib_del_dir, app.lib_del_name);
+            app.lib_last_poll = 0; /* fetch the fresh list right away */
+        } else {
+            snprintf(app.lib_note, sizeof app.lib_note, "Could not delete: %s",
+                     j->err[0] ? j->err : "the console service refused");
+            app.lib_note_err = 1;
+            logmsg("library delete failed (%s/%s): %s", app.lib_del_dir, app.lib_del_name,
+                   j->err[0] ? j->err : "unknown");
+        }
+        app.lib_note_ms = SDL_GetTicks();
     } else if (j->kind == J_APPLY_UPD) {
         if (j->ok) {
             app.upd_apply_sent = 1;
@@ -2495,13 +2574,15 @@ static int draw_tab(int x, int y, int h, const char* label, int active, int coun
 }
 
 static void draw_topbar(void) {
+    /* hairline Switch-red accent fading out from the top-left corner */
+    ui_gradient_h(0, 0, 560, 2, 0xD9E60012u, 0x00E60012u);
     /* brand */
     draw_brand_mark(100, 30, 40);
     ui_text(F_MED, 154, 31, "Switch Store", C_TEXT);
     int bw = ui_text_w(F_MED, "Switch Store");
     int bx = 154 + bw + 14;
     char badge[32];
-    snprintf(badge, sizeof badge, "PS5  ·  v%s", APP_VERSION);
+    snprintf(badge, sizeof badge, "PS5  Β·  v%s", APP_VERSION);
     int ps5w = ui_text_w(F_TINY, badge) + 20;
     ui_round_rect_outline(bx, 36, ps5w, 26, 7, 1, 0x99FFFFFFu);
     ui_text_center(F_TINY, bx + ps5w / 2, 36 + (26 - ui_text_h(F_TINY)) / 2 - 1, badge, C_TEXT);
@@ -2526,46 +2607,46 @@ static void draw_topbar(void) {
         fmt_int_commas(app.catalog_count, num, sizeof num);
         if (app.crawling) {
             dot = C_AMBER;
-            snprintf(l1, sizeof l1, "SYNCING  ·  PAGE %d / %d", app.crawl_page, app.crawl_pages);
+            snprintf(l1, sizeof l1, "SYNCING  Β·  PAGE %d / %d", app.crawl_page, app.crawl_pages);
             snprintf(l2, sizeof l2, "fetching the console catalogue");
         } else if (app.verifying && app.verify_pending > 0) {
             dot = C_AMBER;
-            snprintf(l1, sizeof l1, "ONLINE  ·  %s GAMES", num);
-            snprintf(l2, sizeof l2, "checking game links on console  ·  %d left", app.verify_pending);
+            snprintf(l1, sizeof l1, "ONLINE  Β·  %s GAMES", num);
+            snprintf(l2, sizeof l2, "checking game links on console  Β·  %d left", app.verify_pending);
         } else if (app.job_state[0] && !strcmp(app.job_state, "downloading") && app.job_total > 0) {
             dl_active = 1;
-            snprintf(l1, sizeof l1, "ONLINE  ·  %s GAMES", num);
-            snprintf(l2, sizeof l2, "downloading on console  ·  %d%%", (int)(100.0 * app.job_got / app.job_total));
+            snprintf(l1, sizeof l1, "ONLINE  Β·  %s GAMES", num);
+            snprintf(l2, sizeof l2, "downloading on console  Β·  %d%%", (int)(100.0 * app.job_got / app.job_total));
         } else if (app.job_state[0] && !strcmp(app.job_state, "paused")) {
-            snprintf(l1, sizeof l1, "ONLINE  ·  %s GAMES", num);
-            snprintf(l2, sizeof l2, "download paused  ·  open Downloads to resume or cancel");
+            snprintf(l1, sizeof l1, "ONLINE  Β·  %s GAMES", num);
+            snprintf(l2, sizeof l2, "download paused  Β·  open Downloads to resume or cancel");
         } else {
-            snprintf(l1, sizeof l1, "ONLINE  ·  %s GAMES", num);
+            snprintf(l1, sizeof l1, "ONLINE  Β·  %s GAMES", num);
             if (app.free_known && app.free_bytes > 0) {
                 char fb[24];
                 fmt_bytes(app.free_bytes, fb, sizeof fb);
-                snprintf(l2, sizeof l2, "playable catalogue · links resolved on console  ·  %s free", fb);
+                snprintf(l2, sizeof l2, "playable catalogue Β· links resolved on console  Β·  %s free", fb);
             } else {
-                snprintf(l2, sizeof l2, "playable catalogue · links resolved on console");
+                snprintf(l2, sizeof l2, "playable catalogue Β· links resolved on console");
             }
         }
     } else {
         dot = C_RED2;
-        snprintf(l1, sizeof l1, "STARTING SERVICE…");
-        snprintf(l2, sizeof l2, "console service · port 34279");
+        snprintf(l1, sizeof l1, "STARTING SERVICEβ€¦");
+        snprintf(l2, sizeof l2, "console service Β· port 34279");
     }
     {
         char usuf[96] = "";
         if (!strcmp(app.upd_state, "ready") && app.upd_version[0])
-            snprintf(usuf, sizeof usuf, "  ·  update %s ready", app.upd_version);
+            snprintf(usuf, sizeof usuf, "  Β·  update %s ready", app.upd_version);
         else if (!strcmp(app.upd_state, "downloading") && app.upd_version[0])
-            snprintf(usuf, sizeof usuf, "  ·  downloading update %s", app.upd_version);
+            snprintf(usuf, sizeof usuf, "  Β·  downloading update %s", app.upd_version);
         else if (!strcmp(app.upd_state, "extracting") && app.upd_version[0])
-            snprintf(usuf, sizeof usuf, "  ·  unpacking update %s", app.upd_version);
+            snprintf(usuf, sizeof usuf, "  Β·  unpacking update %s", app.upd_version);
         else if (!strcmp(app.upd_state, "available") && app.upd_version[0])
-            snprintf(usuf, sizeof usuf, "  ·  update %s available", app.upd_version);
+            snprintf(usuf, sizeof usuf, "  Β·  update %s available", app.upd_version);
         else if (!strcmp(app.upd_state, "checking"))
-            snprintf(usuf, sizeof usuf, "  ·  checking for updates");
+            snprintf(usuf, sizeof usuf, "  Β·  checking for updates");
         if (usuf[0]) strncat(l2, usuf, sizeof l2 - strlen(l2) - 1);
     }
     int w1 = ui_text_w(F_SM, l1);
@@ -2590,8 +2671,13 @@ static void draw_catalog_sidebar(int x, int y, int w) {
     for (int i = 0; i < app.ncats; i++) {
         if (iy + 44 > 990) break;
         int sel = (i == app.cat_sel);
-        if (sel) ui_round_rect(x, iy, w, 42, 21, C_WHITE);
-        ui_text_clip(F_MED, x + 22, iy + (42 - ui_text_h(F_MED)) / 2 - 1, w - 22 - 62, app.cats[i].name,
+        if (sel) {
+            /* soft red halo behind the active pill, then a small Switch-red tick */
+            ui_round_rect(x - 6, iy - 4, w + 12, 50, 25, 0x1FE60012u);
+            ui_round_rect(x, iy, w, 42, 21, C_WHITE);
+            ui_round_rect(x + 9, iy + 13, 3, 16, 2, C_RED);
+        }
+        ui_text_clip(F_MED, x + (sel ? 24 : 22), iy + (42 - ui_text_h(F_MED)) / 2 - 1, w - 22 - 62, app.cats[i].name,
                      sel ? C_DARK : C_TEXT2);
         char cnt[24];
         snprintf(cnt, sizeof cnt, "%d", app.cats[i].count);
@@ -2604,7 +2690,15 @@ static void draw_catalog_sidebar(int x, int y, int w) {
 static void draw_cover_art(int media, const char* title, int x, int y, int w, int h, int sel) {
     cover_entry_t* ce = media > 0 ? cover_find(media) : NULL;
     if (ce && ce->tex) {
-        ui_img_draw_cover(ce->tex, ce->w, ce->h, x, y, w, h);
+        /* covers fade in over ~240 ms instead of popping in at full brightness */
+        unsigned int age = SDL_GetTicks() - ce->born;
+        if (ce->born && age < 240u) {
+            int a = (int)(255u * age / 240u);
+            if (a < 0) a = 0;
+            ui_img_draw_cover_alpha(ce->tex, ce->w, ce->h, x, y, w, h, a);
+        } else {
+            ui_img_draw_cover(ce->tex, ce->w, ce->h, x, y, w, h);
+        }
         ui_rect(x, y, w, 1, 0x1FFFFFFFu);
         ui_rect(x, y + h - 1, w, 1, 0x1FFFFFFFu);
         ui_rect(x, y, 1, h, 0x1FFFFFFFu);
@@ -2677,7 +2771,7 @@ static void draw_service_starting(void) {
         ui_text_center(F_SMALL, 960, app.svc_err[0] ? 578 : 560, app.conn_err, C_TEXT3);
     {
         char lb[420];
-        snprintf(lb, sizeof lb, "app log: %s  ·  service log: /data/switchstore/service.log", log_path());
+        snprintf(lb, sizeof lb, "app log: %s  Β·  service log: /data/switchstore/service.log", log_path());
         ui_text_center(F_SMALL, 960, 640, lb, C_MUTED);
     }
     hint_t hints[] = {
@@ -2690,6 +2784,10 @@ static void draw_service_starting(void) {
 
 static void draw_catalog(void) {
     draw_background();
+    /* the selected game's cover washes the backdrop, so moving across the grid
+       changes the mood of the whole screen */
+    if (app.online && app.n > 0 && app.sel >= 0 && app.sel < app.n)
+        draw_ambient_cover(app.items[app.sel].media, 0x50, 0x99050506u, 0xDB050506u);
     draw_topbar();
 
     if (!app.online) {
@@ -2710,14 +2808,16 @@ static void draw_catalog(void) {
     if (app.search[0]) {
         snprintf(sub, sizeof sub, "%s result%s for \"%s\"", num, app.total == 1 ? "" : "s", app.search);
     } else if (app.n > 0 && app.n < app.total) {
-        snprintf(sub, sizeof sub, "%s games  ·  showing %d", num, app.n);
+        char loaded[32];
+        fmt_int_commas(app.n, loaded, sizeof loaded);
+        snprintf(sub, sizeof sub, "%s games  Β·  %s loaded so far", num, loaded);
     } else {
         snprintf(sub, sizeof sub, "%s games", num);
     }
     ui_text_clip(F_SM, mx + 2, 184, 1120, sub, C_TEXT3);
 
     /* sort pill (Triangle cycles) */
-    const char* sort_lbl = app.sort_idx == 1 ? "Z → A" : app.sort_idx == 2 ? "NEWEST" : "A → Z";
+    const char* sort_lbl = app.sort_idx == 1 ? "Z β†’ A" : app.sort_idx == 2 ? "NEWEST" : "A β†’ Z";
     int pw = 238, ph = 52, px = 1820 - pw, py = 132;
     ui_round_rect(px, py, pw, ph, 26, C_FIELD);
     ui_round_rect_outline(px, py, pw, ph, 26, 1, 0x22FFFFFFu);
@@ -2739,7 +2839,7 @@ static void draw_catalog(void) {
         else ui_text(F_SM, qx + 52, py + (ph - ui_text_h(F_SM)) / 2 - 1, "Press L3 to search", C_TEXT3);
     }
     if (app.cat_pending && app.n > 0)
-        ui_text_right(F_SMALL, 1820, 192, "Loading more…", C_TEXT3);
+        ui_text_right(F_SMALL, 1820, 192, "Loading moreβ€¦", C_TEXT3);
 
     hint_t hints[8];
     int nh = 0;
@@ -2803,25 +2903,30 @@ static void draw_catalog(void) {
             int x = mx + c * (card_w + gap_x);
             int y = gy0 + r * row_step;
             int sel = (idx == app.sel);
+            /* the focused tile lifts out of the grid a few pixels with a soft
+               drop shadow underneath, like it floats above its neighbours */
+            int ex = sel ? 4 : 0;
+            if (sel) {
+                ui_round_rect(x - ex - 6, y - ex + 10, card_w + ex * 2 + 12, cover_h + ex * 2, 22, 0x36000000u);
+                draw_focus_glow(x - ex, y - ex, card_w + ex * 2, cover_h + ex * 2, 14);
+            }
+            draw_cover_art(it->media, it->title, x - ex, y - ex, card_w + ex * 2, cover_h + ex * 2, sel);
+            if (sel) draw_focus_ring(x - ex, y - ex, card_w + ex * 2, cover_h + ex * 2, 14);
+            draw_format_badge(x - ex + 10, y - ex + 10, it->fmt[0] ? it->fmt : "NSP", 0);
 
-            if (sel) draw_focus_glow(x, y, card_w, cover_h, 12);
-            draw_cover_art(it->media, it->title, x, y, card_w, cover_h, sel);
-            if (sel) draw_focus_ring(x, y, card_w, cover_h, 12);
-            draw_format_badge(x + 10, y + 10, it->fmt[0] ? it->fmt : "NSP", 0);
-
-            int ty = y + cover_h + 9;
+            int ty = y + cover_h + 11;
             ui_text_clip(F_SM, x, ty, card_w, it->title, sel ? C_TEXT : C_TEXT2);
 
             char line2[96] = {0};
             uint32_t l2col = C_TEXT3;
             if (app.job_id > 0 && app.job_wp == it->id && app.job_state[0] && !job_terminal(app.job_state)) {
                 if (!strcmp(app.job_state, "browser"))
-                    snprintf(line2, sizeof line2, "Resolving link…");
+                    snprintf(line2, sizeof line2, "Resolving linkβ€¦");
                 else if (!strcmp(app.job_state, "downloading")) {
                     int pct = app.job_total > 0 ? (int)(100.0 * app.job_got / app.job_total) : 0;
                     snprintf(line2, sizeof line2, "Downloading  %d%%", pct);
                 } else if (!strcmp(app.job_state, "extracting"))
-                    snprintf(line2, sizeof line2, "Unpacking…");
+                    snprintf(line2, sizeof line2, "Unpackingβ€¦");
                 else if (!strcmp(app.job_state, "paused"))
                     snprintf(line2, sizeof line2, "Paused");
                 l2col = C_TEXT2;
@@ -2840,6 +2945,29 @@ static void draw_catalog(void) {
                 }
             }
         }
+    }
+
+    /* slim scroll rail on the right edge of the grid: position in the whole
+       list (bright thumb) and how much of the catalogue is loaded (faint bar) */
+    if (app.total > VIS_ROWS * COLS) {
+        const int rx = 1842, rw = 4;
+        const int ry = gy0, rh = cover_h + row_step;
+        int rows_total = (app.total + COLS - 1) / COLS;
+        if (rows_total < VIS_ROWS) rows_total = VIS_ROWS;
+        ui_round_rect(rx, ry, rw, rh, rw / 2, 0x1CFFFFFFu);
+        int loaded_h = (int)((double)rh * (double)app.n / (double)app.total);
+        if (loaded_h > rh) loaded_h = rh;
+        if (loaded_h > 6) ui_round_rect(rx, ry, rw, loaded_h, rw / 2, 0x33FFFFFFu);
+        int thumb_h = (int)((double)rh * (double)VIS_ROWS / (double)rows_total);
+        if (thumb_h < 34) thumb_h = 34;
+        if (thumb_h > rh) thumb_h = rh;
+        int max_top = rows_total - VIS_ROWS;
+        if (max_top < 1) max_top = 1;
+        int tr = app.top_row;
+        if (tr < 0) tr = 0;
+        if (tr > max_top) tr = max_top;
+        int ty = ry + (int)((double)(rh - thumb_h) * (double)tr / (double)max_top);
+        ui_round_rect(rx - 2, ty, rw + 4, thumb_h, (rw + 4) / 2, 0xE6FFFFFFu);
     }
 
     hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Open game"};
@@ -2957,7 +3085,7 @@ static void draw_option_row(int x, int y, int w, int h, option_t* o, int sel) {
 
     char sub[320];
     snprintf(sub, sizeof sub, "%s%s%s", o->label,
-             (o->filename[0] && strcasecmp(o->label, o->filename)) ? "  ·  " : "",
+             (o->filename[0] && strcasecmp(o->label, o->filename)) ? "  Β·  " : "",
              o->filename[0] && strcasecmp(o->label, o->filename) ? o->filename : "");
     int right_reserve = sel ? 200 : 24;
     int avail = (x + w - right_reserve) - hx;
@@ -2997,7 +3125,7 @@ static void draw_job_panel(int x, int y, int w, int h) {
 
     if (!strcmp(st, "browser")) {
         ui_text(F_TITLE, tx, ty, "Resolving link", C_TEXT);
-        ui_text_clip(F_SM, tx, ty + 44, innerw, app.job_msg[0] ? app.job_msg : "Resolving the download link automatically — no input needed.", C_TEXT2);
+        ui_text_clip(F_SM, tx, ty + 44, innerw, app.job_msg[0] ? app.job_msg : "Resolving the download link automatically β€” no input needed.", C_TEXT2);
         ui_text_clip(F_SMALL, tx, ty + 82, innerw, "The signed download link is being fetched now; the download starts by itself.", C_TEXT3);
         if (app.dialog_failed)
             ui_text_clip(F_SMALL, tx, ty + 110, innerw, "The browser window could not open on this console.", C_RED2);
@@ -3014,9 +3142,9 @@ static void draw_job_panel(int x, int y, int w, int h) {
         if (app.job_speed > 0) {
             char sp[32];
             fmt_bytes(app.job_speed, sp, sizeof sp);
-            snprintf(line, sizeof line, "%s  ·  %s / %s  ·  %s/s", app.job_saved[0] ? app.job_saved : "Downloading", a, b, sp);
+            snprintf(line, sizeof line, "%s  Β·  %s / %s  Β·  %s/s", app.job_saved[0] ? app.job_saved : "Downloading", a, b, sp);
         } else {
-            snprintf(line, sizeof line, "%s  ·  %s / %s", app.job_saved[0] ? app.job_saved : "Downloading", a, b);
+            snprintf(line, sizeof line, "%s  Β·  %s / %s", app.job_saved[0] ? app.job_saved : "Downloading", a, b);
         }
         ui_text_clip(F_SMALL, tx, y + 132, innerw, line, C_TEXT3);
     } else if (!strcmp(st, "extracting")) {
@@ -3031,7 +3159,7 @@ static void draw_job_panel(int x, int y, int w, int h) {
         char a[32], b[32];
         fmt_bytes(app.job_got, a, sizeof a);
         fmt_bytes(app.job_total, b, sizeof b);
-        snprintf(line, sizeof line, "%s  ·  %s / %s", app.job_saved[0] ? app.job_saved : "Unpacking", a, b);
+        snprintf(line, sizeof line, "%s  Β·  %s / %s", app.job_saved[0] ? app.job_saved : "Unpacking", a, b);
         ui_text_clip(F_SMALL, tx, y + 132, innerw, line, C_TEXT3);
     } else if (!strcmp(st, "paused")) {
         ui_text(F_TITLE, tx, ty, "Paused", C_AMBER);
@@ -3043,14 +3171,14 @@ static void draw_job_panel(int x, int y, int w, int h) {
         char a[32], b[32];
         fmt_bytes(app.job_got, a, sizeof a);
         fmt_bytes(app.job_total, b, sizeof b);
-        snprintf(line, sizeof line, "%s  ·  %s / %s  ·  Cross to resume  ·  Circle to cancel",
+        snprintf(line, sizeof line, "%s  Β·  %s / %s  Β·  Cross to resume  Β·  Circle to cancel",
                  app.job_saved[0] ? app.job_saved : "Download", a, b);
         ui_text_clip(F_SMALL, tx, y + 132, innerw, line, C_TEXT3);
     } else if (!strcmp(st, "done")) {
         ui_text(F_TITLE, tx, ty, "In Eglantine", C_GREEN);
-        ui_text(F_SM, tx, ty + 44, "Reopen EglantinePS5 and open its Library — the game is there.", C_TEXT2);
+        ui_text(F_SM, tx, ty + 44, "Reopen EglantinePS5 and open its Library β€” the game is there.", C_TEXT2);
         if (app.job_saved[0]) ui_text_clip(F_SMALL, tx, ty + 86, innerw, app.job_saved, C_TEXT3);
-        ui_text(F_SMALL, tx, ty + 116, "Games: /data/eglantineps5/roms  ·  Updates & DLC: /data/eglantineps5/updates", C_TEXT3);
+        ui_text(F_SMALL, tx, ty + 116, "Games: /data/eglantineps5/roms  Β·  Updates & DLC: /data/eglantineps5/updates", C_TEXT3);
     } else if (!strcmp(st, "failed")) {
         ui_text(F_TITLE, tx, ty, "Download failed", C_RED2);
         ui_text_wrap(F_SM, tx, ty + 44, innerw, 2, app.job_err[0] ? app.job_err : app.job_msg, C_TEXT2);
@@ -3059,7 +3187,7 @@ static void draw_job_panel(int x, int y, int w, int h) {
         ui_text(F_TITLE, tx, ty, "Cancelled", C_TEXT2);
         ui_text(F_SM, tx, ty + 44, "Press Cross on a download option to start again.", C_TEXT3);
     } else {
-        ui_text(F_SM, tx, ty + 16, app.job_msg[0] ? app.job_msg : "Starting…", C_TEXT3);
+        ui_text(F_SM, tx, ty + 16, app.job_msg[0] ? app.job_msg : "Startingβ€¦", C_TEXT3);
     }
 }
 
@@ -3078,8 +3206,9 @@ static void draw_detail(void) {
     draw_ambient_cover(d->media, 0x6E, 0xB4050506u, 0xE0050506u);
     draw_topbar();
 
-    /* left cover panel */
+    /* left cover panel with a soft drop shadow and glass rim */
     const int cx = 100, cy = 146, cw = 400, ch = 600;
+    ui_round_rect(cx - 8, cy + 4, cw + 16, ch + 18, 26, 0x30000000u);
     ui_round_rect_outline(cx - 10, cy - 10, cw + 20, ch + 20, 20, 8, 0x08FFFFFFu);
     draw_cover_art(d->media, d->title, cx, cy, cw, ch, 0);
     draw_format_badge(cx + 12, cy + 12, d->formats[0] ? d->formats : "NSP", 0);
@@ -3095,12 +3224,13 @@ static void draw_detail(void) {
 
     /* right column */
     const int x = 560, w = 1260;
+    ui_round_rect(x - 18, 145, 4, 15, 2, C_RED);
     ui_text(F_TINY, x, 142, "GAME DETAILS", C_TEXT3);
     int ty = 164;
     int th = ui_text_wrap(F_H1, x, ty, w, 2, d->title, C_TEXT);
     int my = ty + th + 8;
 
-    /* meta chips: date · format · source */
+    /* meta chips: date Β· format Β· source */
     {
         char pd[32];
         pretty_date(d->date, pd, sizeof pd);
@@ -3125,7 +3255,7 @@ static void draw_detail(void) {
         int ph = 86;
         ui_round_rect(x, list_y, w, ph, 16, C_FIELD);
         int loading = (app.detail_pending == d->id || app.detail_need == d->id);
-        const char* msg = loading ? "Loading the download links…"
+        const char* msg = loading ? "Loading the download linksβ€¦"
                           : d->err[0] ? d->err
                                       : "No console-downloadable links on this game's page.";
         uint32_t mc = (d->err[0] && !loading) ? C_AMBER : C_TEXT2;
@@ -3166,7 +3296,7 @@ static void draw_detail(void) {
     } else {
         int loading_opts = (app.detail_pending == d->id || app.detail_need == d->id);
         const char* cross_lbl = (app.start_dl_queued || app.job_post_pending)
-                                    ? "Starting…"
+                                    ? "Startingβ€¦"
                                     : (d->nopts == 0 && !loading_opts ? "Retry" : "Download");
         hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, cross_lbl};
         if (d->nopts > 0) hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Choose link"};
@@ -3211,55 +3341,93 @@ static void rescan_egl(void) {
 
 static void open_library(void) {
     app.screen = SCR_LIBRARY;
+    app.lib_confirm = 0;
     rescan_egl();
     app.lib_last_poll = 0; /* force a fresh /api/library request */
 }
 
-static void draw_library_panel(int x, int y, int w, int h, const char* title, const char* path,
-                               egl_entry_t* list, int n, const char* empty_t, const char* empty_s) {
-    ui_round_rect_grad(x, y, w, h, 20, 0xFF1A1A1Eu, 0xFF101012u);
-    ui_round_rect_outline(x, y, w, h, 20, 1, C_LINE);
-    ui_text(F_TINY, x + 30, y + 22, title, C_TEXT3);
-    ui_text(F_SMALL, x + 30, y + 46, path, C_GREEN);
-    char cnt[32];
-    snprintf(cnt, sizeof cnt, "%d file%s", n, n == 1 ? "" : "s");
-    ui_text_right(F_SMALL, x + w - 30, y + 23, cnt, C_TEXT3);
-    ui_rect(x + 30, y + 78, w - 60, 1, C_LINE2);
+static int draw_lib_segment(int x, int y, int h, const char* label, int count, int active) {
+    char cnt[24];
+    snprintf(cnt, sizeof cnt, "%d", count);
+    int tw = ui_text_w(F_MED, label);
+    int cw = ui_text_w(F_TINY, cnt) + 20;
+    int w = 26 + tw + 12 + cw + 24;
+    if (active) {
+        ui_round_rect(x - 4, y - 4, w + 8, h + 8, (h + 8) / 2, 0x1FFFFFFFu);
+        ui_round_rect(x, y, w, h, h / 2, C_WHITE);
+    } else {
+        ui_round_rect(x, y, w, h, h / 2, C_FIELD);
+        ui_round_rect_outline(x, y, w, h, h / 2, 1, 0x26FFFFFFu);
+    }
+    ui_text(F_MED, x + 26, y + (h - ui_text_h(F_MED)) / 2 - 1, label, active ? C_DARK : C_TEXT2);
+    int px = x + 26 + tw + 12;
+    int py = y + (h - 24) / 2;
+    ui_round_rect(px, py, cw, 24, 12, active ? C_DARK : 0x26FFFFFFu);
+    ui_text_center(F_TINY, px + cw / 2, py + (24 - ui_text_h(F_TINY)) / 2 - 1, cnt, active ? C_WHITE : C_TEXT2);
+    return w;
+}
 
-    if (n == 0) {
-        ui_circle((float)(x + w / 2), (float)(y + h / 2 - 70), 26.0f, 0x12FFFFFFu);
-        ui_ring((float)(x + w / 2), (float)(y + h / 2 - 70), 26.0f, 2.0f, 0x40FFFFFFu);
-        ui_text_center(F_TITLE, x + w / 2, y + h / 2 - 20, empty_t, C_TEXT2);
-        ui_text_center(F_SM, x + w / 2, y + h / 2 + 24, empty_s, C_TEXT3);
-        return;
+/* Delete confirmation for the Library tab: Cross deletes, Circle keeps it. */
+static void draw_library_confirm(void) {
+    ui_rect(0, 0, 1920, 1080, 0xCC050506u);
+    const int pw = 1000, ph = 430;
+    const int px = (1920 - pw) / 2, py = 300;
+    ui_round_rect_grad(px, py, pw, ph, 28, 0xFF1E1E23u, 0xFF0F0F12u);
+    ui_round_rect_outline(px, py, pw, ph, 28, 1, 0x38FFFFFFu);
+    const int ix = px + 56, iw = pw - 112;
+    int deleting = app.lib_confirm == 2;
+    ui_text(F_TINY, ix, py + 38, "LIBRARY  Β·  DELETE FILE", C_RED2);
+    ui_text(F_H1, ix, py + 60, deleting ? "Deletingβ€¦" : "Delete this file?", C_TEXT);
+
+    ui_round_rect(ix, py + 146, iw, 88, 16, 0x14FFFFFFu);
+    ui_round_rect_outline(ix, py + 146, iw, 88, 16, 1, 0x22FFFFFFu);
+    ui_text_clip(F_MED, ix + 24, py + 146 + (88 - ui_text_h(F_MED)) / 2 - 1, iw - 48, app.lib_del_name, C_TEXT);
+
+    char sub[300];
+    const char* dir = !strcmp(app.lib_del_dir, "updates") ? "updates" : "roms";
+    snprintf(sub, sizeof sub,
+             "It will be removed from /data/eglantineps5/%s. EglantinePS5 will no longer see it and this cannot be undone.",
+             dir);
+    ui_text_wrap(F_SM, ix, py + 252, iw, 2, sub, C_TEXT3);
+
+    if (!deleting) {
+        const char* lbl = "Delete file";
+        int bw = ui_text_w(F_MED, lbl) + 76;
+        if (bw < 280) bw = 280;
+        const int bh = 56;
+        int bx = px + pw - 56 - bw, by = py + ph - 92;
+        ui_round_rect(bx, by, bw, bh, 28, C_WHITE);
+        draw_glyph(BTN_CROSS, (float)(bx + 20), (float)(by + bh / 2), 30.0f);
+        ui_text(F_MED, bx + 58, by + (bh - ui_text_h(F_MED)) / 2 - 1, lbl, C_DARK);
+    } else {
+        double t = now_sec();
+        for (int i = 0; i < 3; i++) {
+            int a = 70 + (int)(185.0 * (0.5 + 0.5 * sin(t * 6.0 - (double)i * 0.8)));
+            ui_circle((float)(px + pw - 84 + i * 14), (float)(py + ph - 64), 4.0f,
+                      ((uint32_t)a << 24) | 0xFFFFFFu);
+        }
     }
 
-    int max_rows = (h - 108) / 44;
-    if (max_rows < 1) max_rows = 1;
-    int row = y + 88;
-    for (int i = 0; i < n && i < max_rows; i++) {
-        char sz[32];
-        fmt_bytes((double)list[i].size, sz, sizeof sz);
-        ui_text_right(F_SM, x + w - 30, row + (40 - ui_text_h(F_SM)) / 2 - 1, sz, C_TEXT3);
-        ui_text_clip(F_BODY, x + 30, row + (40 - ui_text_h(F_BODY)) / 2 - 1, w - 60 - 140, list[i].name, C_TEXT);
-        if (i + 1 < n) ui_rect(x + 30, row + 41, w - 60, 1, 0x0FFFFFFF);
-        row += 44;
+    hint_t hints[2];
+    int nh = 0;
+    if (!deleting) {
+        hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Delete file"};
+        hints[nh++] = (hint_t){BTN_CIRCLE, BTN_NONE, "Keep it"};
+    } else {
+        hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Please wait"};
     }
-    if (n > max_rows) {
-        char more[64];
-        snprintf(more, sizeof more, "… and %d more", n - max_rows);
-        ui_text(F_SMALL, x + 30, y + h - 36, more, C_TEXT3);
-    }
+    draw_hints(hints, nh);
 }
 
 static void draw_library(void) {
     draw_background();
     draw_topbar();
+    ui_round_rect(82, 144, 4, 30, 2, C_RED);
     ui_text(F_H1, 100, 126, "Library", C_TEXT);
-    ui_text(F_SM, 102, 188, "EglantinePS5  ·  Games: /data/eglantineps5/roms  ·  Updates & DLC: /data/eglantineps5/updates", C_TEXT3);
+    ui_text(F_SM, 102, 188, "EglantinePS5  Β·  Games: /data/eglantineps5/roms  Β·  Updates & DLC: /data/eglantineps5/updates", C_TEXT3);
     if (app.upd_apply_sent) {
         char up[220];
-        snprintf(up, sizeof up, "Auto-update  ·  installing %s  ·  the app will restart",
+        snprintf(up, sizeof up, "Auto-update  Β·  installing %s  Β·  the app will restart",
                  app.upd_version[0] ? app.upd_version : "update");
         ui_text(F_SM, 102, 214, up, C_GREEN);
     } else if (!strcmp(app.upd_state, "ready") || !strcmp(app.upd_state, "downloading") ||
@@ -3267,10 +3435,10 @@ static void draw_library(void) {
                !strcmp(app.upd_state, "available")) {
         char up[220];
         if (app.upd_version[0])
-            snprintf(up, sizeof up, "Auto-update  ·  %s  ·  %s",
+            snprintf(up, sizeof up, "Auto-update  Β·  %s  Β·  %s",
                      app.upd_msg[0] ? app.upd_msg : app.upd_state, app.upd_version);
         else
-            snprintf(up, sizeof up, "Auto-update  ·  %s", app.upd_msg[0] ? app.upd_msg : app.upd_state);
+            snprintf(up, sizeof up, "Auto-update  Β·  %s", app.upd_msg[0] ? app.upd_msg : app.upd_state);
         ui_text(F_SM, 102, 214, up, C_AMBER);
     }
 
@@ -3299,17 +3467,106 @@ static void draw_library(void) {
         }
     }
 
-    draw_library_panel(100, 256, 850, 700, "GAMES", EGL_ROMS, g_egl_roms, g_egl_roms_n,
-                       "No games yet", "Pick a game in the store and download it.");
-    draw_library_panel(970, 256, 850, 700, "UPDATES & DLC", EGL_UPD, g_egl_upd, g_egl_upd_n,
-                       "No updates or DLC yet", "Updates and DLC are unpacked into this folder.");
+    /* section tabs: Games | Updates & DLC (L1/R1 or left/right) */
+    int sec = app.lib_sec ? 1 : 0;
+    egl_entry_t* list = sec ? g_egl_upd : g_egl_roms;
+    int n = sec ? g_egl_upd_n : g_egl_roms_n;
 
-    hint_t hints[] = {
-        {BTN_CIRCLE, BTN_NONE, "Back"},
-        {BTN_OPTIONS, BTN_NONE, "Store"},
-        {BTN_SQUARE, BTN_NONE, "Downloads"},
-    };
-    draw_hints(hints, 3);
+    const int sy = 258, sh = 50;
+    int sx = 100;
+    sx += draw_lib_segment(sx, sy, sh, "Games", g_egl_roms_n, sec == 0) + 14;
+    draw_lib_segment(sx, sy, sh, "Updates & DLC", g_egl_upd_n, sec == 1);
+
+    /* right side of the tab row: latest delete note (5 s) or the section total */
+    int trow = sy + (sh - ui_text_h(F_SM)) / 2 - 1;
+    if (app.lib_note[0] && (unsigned int)(SDL_GetTicks() - app.lib_note_ms) < 5000u) {
+        ui_text_right_clip(F_SM, 1820, trow, 760, app.lib_note, app.lib_note_err ? C_RED2 : C_GREEN);
+    } else {
+        double total = 0;
+        for (int i = 0; i < n; i++) total += (double)list[i].size;
+        char tb[32];
+        fmt_bytes(total, tb, sizeof tb);
+        char line[96];
+        snprintf(line, sizeof line, "%d file%s  Β·  %s", n, n == 1 ? "" : "s", tb);
+        ui_text_right(F_SM, 1820, trow, line, C_TEXT3);
+    }
+
+    /* list panel */
+    const int px = 100, py = 320, pw = 1720, ph = 648;
+    ui_round_rect_grad(px, py, pw, ph, 20, 0xFF1A1A1Eu, 0xFF101012u);
+    ui_round_rect_outline(px, py, pw, ph, 20, 1, C_LINE);
+
+    if (n == 0) {
+        const char* et = sec ? "No updates or DLC yet" : "No games yet";
+        const char* es = sec ? "Updates and DLC are unpacked into this folder."
+                             : "Pick a game in the store and download it.";
+        ui_circle((float)(px + pw / 2), (float)(py + ph / 2 - 60), 26.0f, 0x12FFFFFFu);
+        ui_ring((float)(px + pw / 2), (float)(py + ph / 2 - 60), 26.0f, 2.0f, 0x40FFFFFFu);
+        ui_text_center(F_TITLE, px + pw / 2, py + ph / 2 - 10, et, C_TEXT2);
+        ui_text_center(F_SM, px + pw / 2, py + ph / 2 + 34, es, C_TEXT3);
+    } else {
+        int sel = app.lib_sel[sec];
+        if (sel < 0) sel = 0;
+        if (sel >= n) sel = n - 1;
+        app.lib_sel[sec] = sel;
+        int top = app.lib_top[sec];
+        if (sel < top) top = sel;
+        if (sel >= top + LIB_VIS_ROWS) top = sel - LIB_VIS_ROWS + 1;
+        int max_top = n - LIB_VIS_ROWS;
+        if (max_top < 0) max_top = 0;
+        if (top > max_top) top = max_top;
+        if (top < 0) top = 0;
+        app.lib_top[sec] = top;
+
+        const int rx = 116, rw = 1648, rh = 72, gap = 8;
+        const int y0 = py + 8;
+        for (int r = 0; r < LIB_VIS_ROWS; r++) {
+            int i = top + r;
+            if (i >= n) break;
+            egl_entry_t* e = &list[i];
+            int is_sel = (i == sel);
+            int y = y0 + r * (rh + gap);
+            if (is_sel) draw_focus_glow(rx, y, rw, rh, 16);
+            ui_round_rect_grad(rx, y, rw, rh, 16, is_sel ? 0xFF23232Au : 0xFF1B1B20u, 0xFF111113u);
+            ui_round_rect_outline(rx, y, rw, rh, 16, is_sel ? 2 : 1, is_sel ? 0xFFFFFFFFu : C_LINE);
+            ui_round_rect(rx + 16, y + 16, 4, rh - 32, 2, sec ? C_AMBER : C_RED);
+
+            char sz[32];
+            fmt_bytes((double)e->size, sz, sizeof sz);
+            int sw = ui_text_w(F_MED, sz);
+            ui_text_right(F_MED, rx + rw - 26, y + (rh - ui_text_h(F_MED)) / 2 - 1, sz, is_sel ? C_TEXT : C_TEXT2);
+            int name_w = rw - 40 - 26 - sw - 30;
+            if (name_w < 120) name_w = 120;
+            ui_text_clip(F_BODY, rx + 34, y + (rh - ui_text_h(F_BODY)) / 2 - 1, name_w, e->name, C_TEXT);
+        }
+
+        /* scroll rail: position in the section + how many rows are on screen */
+        if (n > LIB_VIS_ROWS) {
+            const int tx = 1790, tw = 4, ty0 = py + 16, th = ph - 32;
+            ui_round_rect(tx, ty0, tw, th, tw / 2, 0x1CFFFFFFu);
+            int thumb_h = (int)((double)th * (double)LIB_VIS_ROWS / (double)n);
+            if (thumb_h < 40) thumb_h = 40;
+            if (thumb_h > th) thumb_h = th;
+            int my = ty0 + (int)((double)(th - thumb_h) * (double)top / (double)max_top);
+            ui_round_rect(tx - 2, my, tw + 4, thumb_h, (tw + 4) / 2, 0xE6FFFFFFu);
+        }
+    }
+
+    if (app.lib_confirm) {
+        draw_library_confirm();
+        return;
+    }
+
+    hint_t hints[8];
+    int nh = 0;
+    hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Delete file"};
+    if (n > 0) hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Select"};
+    hints[nh++] = (hint_t){BTN_L1, BTN_R1, "Section"};
+    if (n > LIB_VIS_ROWS) hints[nh++] = (hint_t){BTN_L2, BTN_R2, "Page"};
+    hints[nh++] = (hint_t){BTN_CIRCLE, BTN_NONE, "Back"};
+    hints[nh++] = (hint_t){BTN_SQUARE, BTN_NONE, "Downloads"};
+    hints[nh++] = (hint_t){BTN_OPTIONS, BTN_NONE, "Store"};
+    draw_hints(hints, nh);
 }
 
 /* ------------------------------------------------------------------ update prompt */
@@ -3343,10 +3600,10 @@ static void draw_update_prompt(void) {
 
         char sub[240];
         if (ready)
-            snprintf(sub, sizeof sub, "You are on v%s  ·  %s is downloaded and waiting to be installed",
+            snprintf(sub, sizeof sub, "You are on v%s  Β·  %s is downloaded and waiting to be installed",
                      APP_VERSION, vtag);
         else
-            snprintf(sub, sizeof sub, "You are on v%s  ·  %s is available from GitHub", APP_VERSION, vtag);
+            snprintf(sub, sizeof sub, "You are on v%s  Β·  %s is available from GitHub", APP_VERSION, vtag);
         ui_text_clip(F_SM, ix, py + 134, iw, sub, C_TEXT3);
         ui_rect(ix, py + 176, iw, 1, C_LINE2);
 
@@ -3417,19 +3674,19 @@ static void draw_update_prompt(void) {
     unsigned int apply_age = (app.upd_apply_sent && app.upd_apply_at)
                                  ? (unsigned int)(SDL_GetTicks() - app.upd_apply_at) : 0;
     if (app.upd_apply_sent && apply_age > 15000u)
-        snprintf(sub, sizeof sub, "Update files are installed  ·  if Switch Store didn't restart, close it and open it again");
+        snprintf(sub, sizeof sub, "Update files are installed  Β·  if Switch Store didn't restart, close it and open it again");
     else if (app.upd_apply_sent)
-        snprintf(sub, sizeof sub, "%s is installing  ·  Switch Store will restart in a moment", vtag);
+        snprintf(sub, sizeof sub, "%s is installing  Β·  Switch Store will restart in a moment", vtag);
     else if (ready)
-        snprintf(sub, sizeof sub, "%s is downloaded  ·  waiting for active downloads to finish, then installing", vtag);
+        snprintf(sub, sizeof sub, "%s is downloaded  Β·  waiting for active downloads to finish, then installing", vtag);
     else if (!strcmp(state, "extracting"))
-        snprintf(sub, sizeof sub, "Unpacking %s  ·  the app will restart automatically", vtag);
+        snprintf(sub, sizeof sub, "Unpacking %s  Β·  the app will restart automatically", vtag);
     else if (!strcmp(state, "downloading"))
-        snprintf(sub, sizeof sub, "Fetching %s from GitHub  ·  the app will restart automatically", vtag);
+        snprintf(sub, sizeof sub, "Fetching %s from GitHub  Β·  the app will restart automatically", vtag);
     else if (!strcmp(state, "error"))
         snprintf(sub, sizeof sub, "%s could not be installed", vtag);
     else
-        snprintf(sub, sizeof sub, "Starting the %s download…", vtag);
+        snprintf(sub, sizeof sub, "Starting the %s downloadβ€¦", vtag);
     ui_text_clip(F_SM, ix, py + 134, iw, sub, C_TEXT3);
     ui_rect(ix, py + 176, iw, 1, C_LINE2);
 
@@ -3462,18 +3719,18 @@ static void draw_update_prompt(void) {
             char a[32], b[32];
             fmt_bytes(app.upd_got, a, sizeof a);
             fmt_bytes(app.upd_total, b, sizeof b);
-            snprintf(line, sizeof line, "%s / %s  ·  %d%%", a, b, pct);
+            snprintf(line, sizeof line, "%s / %s  Β·  %d%%", a, b, pct);
         } else if (app.upd_apply_sent) {
             snprintf(line, sizeof line, "%s", apply_age > 15000u ? "Close and reopen Switch Store to finish"
-                                                                  : "Launching the updater…");
+                                                                  : "Launching the updaterβ€¦");
         } else if (ready) {
-            snprintf(line, sizeof line, "Ready to install — waiting for downloads to finish");
+            snprintf(line, sizeof line, "Ready to install β€” waiting for downloads to finish");
         } else if (!strcmp(state, "extracting")) {
-            snprintf(line, sizeof line, "Unpacking the update package…");
+            snprintf(line, sizeof line, "Unpacking the update packageβ€¦");
         } else if (!strcmp(state, "downloading")) {
             snprintf(line, sizeof line, "%d%%", pct < 0 ? 0 : pct);
         } else {
-            snprintf(line, sizeof line, "Starting download…");
+            snprintf(line, sizeof line, "Starting downloadβ€¦");
         }
         ui_text(F_SM, bx, by + 36, line, C_TEXT2);
     }
@@ -3512,12 +3769,13 @@ static const char* dl_state_label(const char* st) {
 static void draw_downloads(void) {
     draw_background();
     draw_topbar();
+    ui_round_rect(82, 144, 4, 30, 2, C_RED);
     ui_text(F_H1, 100, 126, "Downloads", C_TEXT);
     char sub[200];
     if (app.ndl_active > 0)
-        snprintf(sub, sizeof sub, "%d active  ·  %d in this session  ·  resolved and downloaded straight on the console", app.ndl_active, app.ndl);
+        snprintf(sub, sizeof sub, "%d active  Β·  %d in this session  Β·  resolved and downloaded straight on the console", app.ndl_active, app.ndl);
     else
-        snprintf(sub, sizeof sub, "%d in this session  ·  downloads are resolved and saved straight into EglantinePS5", app.ndl);
+        snprintf(sub, sizeof sub, "%d in this session  Β·  downloads are resolved and saved straight into EglantinePS5", app.ndl);
     ui_text(F_SM, 102, 188, sub, C_TEXT3);
     if (app.ndl > 0) {
         int nact = 0, npause = 0, ndone = 0, nfail = 0;
@@ -3530,7 +3788,7 @@ static void draw_downloads(void) {
             else nact++;
         }
         char sm[160];
-        snprintf(sm, sizeof sm, "%d active  ·  %d paused  ·  %d done  ·  %d failed", nact, npause, ndone, nfail);
+        snprintf(sm, sizeof sm, "%d active  Β·  %d paused  Β·  %d done  Β·  %d failed", nact, npause, ndone, nfail);
         ui_text_right(F_SM, 1820, 136, sm, C_TEXT3);
     }
 
@@ -3625,26 +3883,26 @@ static void draw_downloads(void) {
                 if (d->total > 0 && d->speed > 0) {
                     char sp[32];
                     fmt_bytes(d->speed, sp, sizeof sp);
-                    snprintf(line, sizeof line, "%s  ·  %s / %s  ·  %s/s%s%s", d->saved[0] ? d->saved : "Downloading", a, b, sp,
-                             d->host[0] ? "  ·  " : "", d->host);
+                    snprintf(line, sizeof line, "%s  Β·  %s / %s  Β·  %s/s%s%s", d->saved[0] ? d->saved : "Downloading", a, b, sp,
+                             d->host[0] ? "  Β·  " : "", d->host);
                 } else {
-                    snprintf(line, sizeof line, "%s  ·  %s / %s%s%s", d->saved[0] ? d->saved : "Downloading", a, b,
-                             d->host[0] ? "  ·  " : "", d->host);
+                    snprintf(line, sizeof line, "%s  Β·  %s / %s%s%s", d->saved[0] ? d->saved : "Downloading", a, b,
+                             d->host[0] ? "  Β·  " : "", d->host);
                 }
             } else if (!strcmp(d->state, "extracting")) {
                 char a[32], b[32];
                 fmt_bytes(d->got, a, sizeof a);
                 fmt_bytes(d->total, b, sizeof b);
-                snprintf(line, sizeof line, "Unpacking %s  ·  %s / %s", d->saved[0] ? d->saved : "archive", a, b);
+                snprintf(line, sizeof line, "Unpacking %s  Β·  %s / %s", d->saved[0] ? d->saved : "archive", a, b);
             } else if (!strcmp(d->state, "paused")) {
                 char a[32], b[32];
                 fmt_bytes(d->got, a, sizeof a);
                 fmt_bytes(d->total, b, sizeof b);
-                snprintf(line, sizeof line, "Paused  ·  %s / %s%s%s  ·  Cross to resume  ·  Square to cancel",
-                         a, b, d->host[0] ? "  ·  " : "", d->host);
+                snprintf(line, sizeof line, "Paused  Β·  %s / %s%s%s  Β·  Cross to resume  Β·  Square to cancel",
+                         a, b, d->host[0] ? "  Β·  " : "", d->host);
             } else if (!strcmp(d->state, "done")) {
-                snprintf(line, sizeof line, "%s%s%s", d->saved[0] ? d->saved : "Saved", d->saved[0] ? "  ·  " : "",
-                         "in EglantinePS5 — reopen its Library to play");
+                snprintf(line, sizeof line, "%s%s%s", d->saved[0] ? d->saved : "Saved", d->saved[0] ? "  Β·  " : "",
+                         "in EglantinePS5 β€” reopen its Library to play");
             } else if (!strcmp(d->state, "failed")) {
                 snprintf(line, sizeof line, "%s", d->error[0] ? d->error : (d->message[0] ? d->message : "Download failed"));
             } else if (!strcmp(d->state, "cancelled")) {
@@ -3657,7 +3915,7 @@ static void draw_downloads(void) {
         }
         if (app.ndl > n || first > 0) {
             char more[96];
-            snprintf(more, sizeof more, "%d more  ·  D-pad to scroll the list", app.ndl - n);
+            snprintf(more, sizeof more, "%d more  Β·  D-pad to scroll the list", app.ndl - n);
             ui_text(F_SMALL, x + 8, y0 + n * (row_h + gap) + 2, more, C_TEXT3);
         }
     }
@@ -3767,8 +4025,8 @@ static void handle_catalog_input(void) {
             request_detail(it->id);
             if (!cover_find(it->media)) request_cover(it->media);
         }
-        if (app.n > 0 && app.n < app.total && app.n < MAX_ITEMS && !app.cat_done && app.sel >= app.n - 8 &&
-            !app.cat_pending && !g_job && app.gen_loaded == app.gen) {
+        if (app.n > 0 && app.n < app.total && app.n < MAX_ITEMS && !app.cat_done &&
+            app.sel >= app.n - PREFETCH_ITEMS && !app.cat_pending && !g_job && app.gen_loaded == app.gen) {
             request_catalog(app.n, 1);
         }
     }
@@ -3912,8 +4170,38 @@ static void handle_detail_input(void) {
 }
 
 static void handle_library_input(void) {
+    /* delete confirmation overlay owns the controller while it is open */
+    if (app.lib_confirm == 2) return; /* waiting for the service reply */
+    if (app.lib_confirm == 1) {
+        if (g_hits[PB_A]) { request_library_delete(); return; }
+        if (g_hits[PB_B] || g_hits[PB_START]) { app.lib_confirm = 0; return; }
+        return;
+    }
     if (g_hits[PB_X]) { app.screen = SCR_DOWNLOADS; app.dl_last_poll = 0; return; }
-    if (g_hits[PB_B] || g_hits[PB_START] || g_hits[PB_A]) app.screen = SCR_CATALOG;
+    if (g_hits[PB_B] || g_hits[PB_START]) { app.screen = SCR_CATALOG; return; }
+    if (g_hits[PB_L1] || g_hits[PB_R1] || g_hits[PB_LEFT] || g_hits[PB_RIGHT]) {
+        app.lib_sec = (g_hits[PB_R1] || g_hits[PB_RIGHT]) ? 1 : 0;
+        return;
+    }
+    int sec = app.lib_sec ? 1 : 0;
+    int n = sec ? g_egl_upd_n : g_egl_roms_n;
+    if (n <= 0) return;
+    int sel = app.lib_sel[sec];
+    if (sel < 0) sel = 0;
+    if (sel >= n) sel = n - 1;
+    if (g_hits[PB_UP] && sel > 0) sel--;
+    if (g_hits[PB_DOWN] && sel < n - 1) sel++;
+    if (g_hits[PB_L2]) sel -= LIB_VIS_ROWS;
+    if (g_hits[PB_R2]) sel += LIB_VIS_ROWS;
+    if (sel < 0) sel = 0;
+    if (sel > n - 1) sel = n - 1;
+    app.lib_sel[sec] = sel;
+    if (g_hits[PB_A]) {
+        egl_entry_t* e = sec ? &g_egl_upd[sel] : &g_egl_roms[sel];
+        snprintf(app.lib_del_dir, sizeof app.lib_del_dir, "%s", sec ? "updates" : "roms");
+        snprintf(app.lib_del_name, sizeof app.lib_del_name, "%s", e->name);
+        app.lib_confirm = 1;
+    }
 }
 
 /* Self-update prompt: Cross confirms the install, Circle (or Start) skips it
@@ -4053,7 +4341,7 @@ static void update_download_flow(void) {
     }
 
     /* if the browser closed before the job finished (or failed to open), cancel
-       the waiting job once — not on every frame while the stale poll catches up */
+       the waiting job once β€” not on every frame while the stale poll catches up */
     if (in_browser && !app.dialog_active && app.job_dialog_attempted && app.job_id > 0 && !g_job &&
         !app.dialog_cancel_sent) {
         app.dialog_cancel_sent = 1;
@@ -4288,7 +4576,8 @@ int main(void) {
         if (app.online && app.screen == SCR_CATALOG && app.cats_loaded && !g_job && !app.cat_pending) {
             if (app.gen_loaded != app.gen) {
                 request_catalog(0, 0);
-            } else if (app.n > 0 && app.n < app.total && app.n < MAX_ITEMS && !app.cat_done && app.sel >= app.n - 6) {
+            } else if (app.n > 0 && app.n < app.total && app.n < MAX_ITEMS && !app.cat_done &&
+                       app.sel >= app.n - PREFETCH_ITEMS) {
                 request_catalog(app.n, 1);
             }
         }

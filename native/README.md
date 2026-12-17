@@ -17,6 +17,59 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.9.11 changes
+
+- **Library tab rebuilt: navigable list + delete.**
+  - The two static panels (which cut off after a handful of rows with
+    "… and N more") are replaced by a single list with **Games** and
+    **Updates & DLC** segment tabs (counts on each, L1/R1 or D-pad left/right
+    switches; the app remembers the selected row and scroll position per
+    section). D-pad up/down moves the cursor (hold repeats), L2/R2 pages by 8
+    rows; 8 rows are visible and the list scrolls to keep the selection in
+    view, with a slim scroll rail on the right. Each row shows the filename and
+    its size; the right side of the tab row shows the active section's file
+    count + total size.
+  - **Cross on a file opens a delete confirmation overlay** ("Delete this
+    file?" with the name, path and a Cross "Delete file" button); Circle (or
+    Options) keeps it. Confirming sends `J_LIB_DEL` → `POST
+    /api/library/delete {"dir":"roms"|"updates","name":"..."}` on the
+    foreground request slot, locks the overlay while in flight ("Deleting…"),
+    then refreshes `/api/library` immediately. Result / failure is shown as a
+    5-second note next to the tabs and logged (`library: deleted …` /
+    `library delete failed …`). Square still opens Downloads and Options still
+    goes to the Store; Circle/Options go back.
+  - Section tabs use the active = white pill styling; empty sections show
+    their own wording ("No games yet" / "No updates or DLC yet").
+- **Service: `POST /api/library/delete`.**
+  - Validates `dir` is `roms`/`updates` and `name` is a plain filename (no
+    `/`, `\`, `.` or `..`; < 200 chars) → 400 `bad library entry`; missing /
+    non-regular → 404 `file not found`; refuses while any job is in
+    `JS_EXTRACTING` → 409 `an unpack is in progress - wait for it to finish`;
+    otherwise `unlink()`s the file and answers
+    `{"ok":true,"name","dir","freed"}`.
+  - **File→game map (`LIB_FILES` = `/data/switchstore/library-files.tsv`).**
+    `job_thread_main` snapshots the destination folder before unpacking and
+    after success records every newly appeared filename for that job's
+    `wp_id` (`lib_map_add` / `lib_record_new_files`; direct `.nsp` moves record
+    `saved` too). On delete, `lib_after_delete()` prunes the deleted/stale map
+    lines, rewrites `library.tsv` without entries whose mapped files are all
+    gone, and calls `load_library()` so `/api/status` `installed`, the
+    catalogue's `ready`/IN EGLANTINE badge and the Library tab badge update.
+    Legacy `library.tsv` lines with no map are kept.
+- **Catalogue grid polish + full-catalogue browsing.**
+  - `PAGE_SIZE` 36 → 60, `MAX_ITEMS` 360 → 8192, `CAT_PAGE_MAX` 40 → 60, and
+    prefetch (`PREFETCH_ITEMS` 18) fetches the next page while the cursor is
+    within 18 items of the loaded end (was 8/6), so scrolling past a page seam
+    doesn't stall; subheader shows "N games · X loaded so far".
+  - Covers fade in over ~240 ms (`cover_entry_t.born`); the selected game's
+    cover washes the catalogue backdrop (`draw_ambient_cover`); the focused
+    tile lifts 4 px with a drop shadow; a right-edge scroll rail shows list
+    position (bright thumb) and loaded share (faint bar); the active category
+    pill gets a soft red halo + red tick; page headings on Library / Downloads
+    and the GAME DETAILS column get the Switch-red accent bar; detail cover
+    gets a shadow.
+- Version bumped to **2.9.11** (`contentVersion` `02.009.011`).
+
 ## v2.9.10 changes
 
 - **FileKeeper share-link 404 fixed (manual redirect + cookie replay).**
@@ -610,17 +663,22 @@ console and unpacks it into EglantinePS5's folders.
 
 ## Controls (DualSense)
 
-| Input | Catalogue | Game detail | Downloads | Active job |
-| --- | --- | --- | --- | --- |
-| D-pad / left stick | move | move between download options | select / scroll jobs | – |
-| L2 / R2 | jump a row | – | – | – |
-| Cross | open game | start download; resume when paused | pause / resume selected job | resume when paused |
-| Circle | – | back, or cancel the active job while it runs | back | cancel |
-| Square | Downloads window | Downloads window | cancel selected job | Downloads window |
-| L1 / R1 | previous / next category | – | – | – |
-| Triangle | cycle sort (A→Z · Z→A · NEWEST) | – | – | – |
-| Options | Library (Eglantine files) | Library | Library | Library |
-| L3 | Search overlay (on-screen keyboard) | – | – | – |
+| Input | Catalogue | Game detail | Downloads | Library | Active job |
+| --- | --- | --- | --- | --- | --- |
+| D-pad / left stick | move | move between download options | select / scroll jobs | select / scroll files | – |
+| L2 / R2 | jump a row | – | – | page the list | – |
+| Cross | open game | start download; resume when paused | pause / resume selected job | delete selected file (asks first) | resume when paused |
+| Circle | – | back, or cancel the active job while it runs | back | back, or keep the file in the delete prompt | cancel |
+| Square | Downloads window | Downloads window | cancel selected job | Downloads window | Downloads window |
+| L1 / R1 (or left / right) | previous / next category | – | – | Games / Updates & DLC | – |
+| Triangle | cycle sort (A→Z · Z→A · NEWEST) | – | – | – | – |
+| Options | Library (Eglantine files) | Library | Library | Store (catalogue) | Library |
+| L3 | Search overlay (on-screen keyboard) | – | – | – | – |
+
+Library tab: L1/R1 or left/right switches Games (`/data/eglantineps5/roms`) and
+Updates & DLC (`/data/eglantineps5/updates`); D-pad scrolls, L2/R2 pages;
+Cross opens the delete confirmation (Cross deletes through
+`POST /api/library/delete`, Circle keeps the file).
 
 Search overlay: D-pad moves between keys, Cross selects, Square deletes,
 Triangle adds a space, Circle closes; `SEARCH` applies the filter,
