@@ -17,6 +17,25 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.9.14 changes
+
+- **Archive folder routing (Base Game / Update folders).** `extract.c` classifies
+  each entry from its folder chain and filename (`rom_path_classify()`):
+  update/DLC folders and update-named files extract straight to
+  `/data/eglantineps5/updates`, base-game folders and base files to
+  `/data/eglantineps5/roms`; entries with no signal follow the job kind. This
+  handles archives with two subfolders like the phone-extracted Pokemon Let's
+  Go Eevee RAR (Base Game + Update 1.0.2) in both directions, and direct ROM
+  downloads are routed the same way. The job now snapshots and maps new files
+  in both folders for Library bookkeeping.
+- **Retrospective layout migration on startup.** `migrate_eglantine_layout()`
+  scans `roms/` and `updates/` before serving: misplaced update files in `roms/`
+  move to `updates/`, nested files from old folder-preserving unzips are
+  flattened, exact duplicates are dropped (different same-name files get a
+  ` (2)` suffix), empty folders are removed and `library-files.tsv` entries
+  are rewritten. Folders containing `exefs/`/`romfs/` (extracted loose dumps)
+  are skipped untouched.
+
 ## v2.9.13 changes
 
 - **"archive error at 100%" on full-size downloads fixed (Pokemon Let's Go Eevee).**

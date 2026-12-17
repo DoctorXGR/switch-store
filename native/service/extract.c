@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <ctype.h>
+#include <locale.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -18,6 +20,181 @@ static const char* PASSWORDS[] = {
 
 static int wanted_file(const char* name) {
     return ends_ci(name, ".nsp") || ends_ci(name, ".xci") || ends_ci(name, ".nsz") || ends_ci(name, ".nup");
+}
+
+/* ---- archive folder routing -------------------------------------------------
+   Archives from the phone/site dumps often keep a wrapper folder with two
+   subfolders: a base-game folder (the .nsp/.nup) and an update folder (the
+   update .nsp). We classify every entry by its folder chain and filename so
+   the base lands in Eglantine's roms folder and the update in updates/. */
+
+static int hex_digit(int c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+static int hex_val(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return c - 'A' + 10;
+}
+
+/* Case-insensitive whole-word match: letters on either side reject the match
+   ("Dispatch" is not "patch"); a trailing plural 's' is allowed. */
+static int word_ci(const char* s, const char* w) {
+    size_t wl = strlen(w);
+    if (!s || !wl) return 0;
+    for (const char* p = s; *p; p++) {
+        if (strncasecmp(p, w, wl) != 0) continue;
+        unsigned char prev = p > s ? (unsigned char)p[-1] : 0;
+        unsigned char next = (unsigned char)p[wl];
+        int left_ok = !prev || !isalpha(prev);
+        int right_ok = !next || !isalpha(next);
+        if (!right_ok && (next == 's' || next == 'S')) {
+            unsigned char n2 = (unsigned char)p[wl + 1];
+            right_ok = !n2 || !isalpha(n2);
+        }
+        if (left_ok && right_ok) return 1;
+    }
+    return 0;
+}
+
+static int has_update_marker(const char* s) {
+    if (!s || !*s) return 0;
+    if (contains_ci(s, "update")) return 1;
+    if (word_ci(s, "upd") || word_ci(s, "patch") || word_ci(s, "patches") || word_ci(s, "dlc") ||
+        word_ci(s, "addon") || word_ci(s, "add-on"))
+        return 1;
+    return 0;
+}
+
+static int has_base_marker(const char* s) {
+    if (!s || !*s) return 0;
+    if (word_ci(s, "base")) return 1;
+    if (contains_ci(s, "base_game") || contains_ci(s, "base-game")) return 1;
+    return 0;
+}
+
+/* Version tags like [v0], [v131072], [v1.0.1] and a trailing "v131072.nsp". */
+static void parse_version_tags(const char* s, int* seen, int* nonzero) {
+    *seen = 0;
+    *nonzero = 0;
+    if (!s) return;
+    for (const char* p = s; *p; p++) {
+        if ((*p != 'v' && *p != 'V') || !isdigit((unsigned char)p[1])) continue;
+        if (p > s && isalpha((unsigned char)p[-1])) continue;
+        const char* q = p + 1;
+        int digits = 0, nz = 0;
+        while (isdigit((unsigned char)*q) || (*q == '.' && isdigit((unsigned char)q[1]))) {
+            if (*q != '.') {
+                digits++;
+                if (*q != '0') nz = 1;
+            }
+            q++;
+        }
+        if (!digits) continue;
+        /* Accept a bracketed tag ("[v1.0.1]") or one ending at an extension
+           boundary ("... v131072.nsp"); reject title words like "V8 Supercars". */
+        const char* r = q;
+        while (*r == ' ') r++;
+        int bracketed = q > s && (*q == ']' || *q == ')');
+        int at_ext = (*r == '.' && (ends_ci(r, ".nsp") || ends_ci(r, ".xci") || ends_ci(r, ".nsz") ||
+                                    ends_ci(r, ".nup") || ends_ci(r, ".rar") || ends_ci(r, ".zip") ||
+                                    ends_ci(r, ".7z") || ends_ci(r, ".part")));
+        int bare_end = (*q == 0 || *q == ']' || *q == ')');
+        if (!bracketed && !at_ext && !bare_end) continue;
+        /* bracketed is actually just closed by ']' which bare_end also covers */
+        *seen = 1;
+        if (nz) *nonzero = 1;
+    }
+}
+
+/* Last 12 bits of a 16-hex-digit Switch title id: 0x000 base, 0x800 update. */
+static int parse_tid_kind(const char* s) {
+    if (!s) return 0;
+    int state = 0;
+    for (const char* p = s; *p; p++) {
+        if (!hex_digit((unsigned char)*p)) continue;
+        const char* q = p;
+        int n = 0;
+        while (hex_digit((unsigned char)*q)) {
+            n++;
+            if (n > 16) break;
+            q++;
+        }
+        int before_ok = (p == s) || !hex_digit((unsigned char)p[-1]);
+        int after_ok = !hex_digit((unsigned char)*q);
+        if (n == 16 && before_ok && after_ok) {
+            int v = (hex_val((unsigned char)p[13]) << 8) | (hex_val((unsigned char)p[14]) << 4) |
+                    hex_val((unsigned char)p[15]);
+            if (v == 0x800) return 2;
+            if (v == 0x000) state = 1;
+        }
+        p = q - 1;
+    }
+    return state;
+}
+
+int rom_path_classify(const char* path) {
+    if (!path || !*path) return -1;
+    char buf[1024];
+    snprintf(buf, sizeof buf, "%s", path);
+    for (char* p = buf; *p; p++)
+        if (*p == '\\') *p = '/';
+    size_t bl = strlen(buf);
+    while (bl > 0 && buf[bl - 1] == '/') buf[--bl] = 0;
+    char* slash = strrchr(buf, '/');
+    const char* fname = slash ? slash + 1 : buf;
+    char dirpart[1024];
+    if (slash) {
+        *slash = 0;
+        snprintf(dirpart, sizeof dirpart, "%s", buf);
+    } else {
+        dirpart[0] = 0;
+        fname = buf;
+    }
+
+    /* 1. Folder chain, closest folder first. A folder that clearly says
+       Update/Patches/DLC (and not Base) wins; a Base folder says game. */
+    if (dirpart[0]) {
+        char* end = dirpart + strlen(dirpart);
+        while (end > dirpart) {
+            while (end > dirpart && end[-1] == '/') *--end = 0;
+            if (end == dirpart) break;
+            char* start = end;
+            while (start > dirpart && start[-1] != '/') start--;
+            char seg[300];
+            size_t sl = (size_t)(end - start);
+            if (sl >= sizeof seg) sl = sizeof seg - 1;
+            memcpy(seg, start, sl);
+            seg[sl] = 0;
+            int up = has_update_marker(seg);
+            int bs = has_base_marker(seg);
+            if (up && !bs) return 1;
+            if (bs && !up) return 0;
+            if (start == dirpart) break;
+            end = start;
+        }
+    }
+
+    /* 2. Explicit markers in the filename. */
+    int fup = has_update_marker(fname);
+    int fbs = has_base_marker(fname);
+    if (fbs && !fup) return 0;
+    if (fup && !fbs) return 1;
+
+    /* 3. .nup is a combined package that belongs to games (unless folder/name
+       already said otherwise above). */
+    if (ends_ci(fname, ".nup")) return 0;
+
+    /* 4. Version tag: [v0] is a base dump; any non-zero version is an update. */
+    int ver_seen = 0, ver_nonzero = 0;
+    parse_version_tags(fname, &ver_seen, &ver_nonzero);
+    if (ver_seen) return ver_nonzero ? 1 : 0;
+
+    /* 5. Title id: ...800 = update, ...000 = base. */
+    int tid = parse_tid_kind(fname);
+    if (tid == 2) return 1;
+    if (tid == 1) return 0;
+    return -1;
 }
 
 static struct archive* open_archive(const char* path, const char* pw) {
@@ -61,8 +238,17 @@ static int run_extract(struct archive* a, extract_req_t* req, int* extracted, in
             archive_read_data_skip(a);
             continue;
         }
+        /* Route by the archive's own folder structure/filename: a base-game
+           folder (or unmarked game) -> dest_dir, an Update/DLC folder or
+           update-named file -> update_dir. Ambiguous entries follow the job
+           kind (default_update). */
+        int cls = rom_path_classify(pathname);
+        int is_upd = cls >= 0 ? cls : (req->default_update ? 1 : 0);
+        const char* tdir = req->dest_dir;
+        if (is_upd && req->update_dir && req->update_dir[0]) tdir = req->update_dir;
+        mkdir_p(tdir);
         char dest[600], part[640];
-        snprintf(dest, sizeof dest, "%s/%s", req->dest_dir, base);
+        snprintf(dest, sizeof dest, "%s/%s", tdir, base);
         snprintf(part, sizeof part, "%s.part", dest);
         int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0666);
         if (fd < 0) {
@@ -235,9 +421,22 @@ int extract_update_zip(const char* zip_path, const char* stage_dir, char* err, s
     return ret;
 }
 
+static void ensure_utf8_locale(void) {
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    const char* cur = setlocale(LC_CTYPE, NULL);
+    if (!cur || !strcmp(cur, "C") || !strcmp(cur, "POSIX")) {
+        if (!setlocale(LC_CTYPE, "C.UTF-8") && !setlocale(LC_CTYPE, "en_US.UTF-8"))
+            setlocale(LC_CTYPE, "");
+    }
+}
+
 int extract_archive(extract_req_t* req) {
     req->err[0] = 0;
+    ensure_utf8_locale();
     mkdir_p(req->dest_dir);
+    if (req->update_dir && req->update_dir[0]) mkdir_p(req->update_dir);
     char last_err[256] = "archive could not be opened";
     for (int i = 0; PASSWORDS[i]; i++) {
         struct archive* a = open_archive(req->archive_path, PASSWORDS[i]);

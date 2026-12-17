@@ -36,7 +36,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.13"
+#define SVC_VERSION "2.9.14"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -2282,6 +2282,48 @@ static void lib_map_add(int wp_id, const char* token, const char* name) {
         fprintf(f, "%d\t%s\t%s\n", wp_id, token, name);
         fclose(f);
     }
+}
+
+/* Rewrite LIB_FILES when a file is moved between Eglantine's folders so the
+   Library delete/installed bookkeeping keeps pointing at it. */
+static void lib_map_move(const char* old_token, const char* old_name, const char* new_token, const char* new_name) {
+    if (!old_token || !old_name || !new_token || !new_name) return;
+    if (!strcmp(old_token, new_token) && !strcmp(old_name, new_name)) return;
+    FILE* in = fopen(LIB_FILES, "r");
+    if (!in) return;
+    char tmp[512];
+    snprintf(tmp, sizeof tmp, "%s.tmp", LIB_FILES);
+    FILE* out = fopen(tmp, "w");
+    if (!out) {
+        fclose(in);
+        return;
+    }
+    char line[600];
+    int changed = 0;
+    while (fgets(line, sizeof line, in)) {
+        char proc[600];
+        snprintf(proc, sizeof proc, "%s", line);
+        char* t1 = strchr(proc, '\t');
+        char* t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+        if (t1 && t2) {
+            size_t tl = (size_t)(t2 - (t1 + 1));
+            char* fn = t2 + 1;
+            size_t fl = strlen(fn);
+            while (fl && (fn[fl - 1] == '\n' || fn[fl - 1] == '\r')) fn[--fl] = 0;
+            if (tl == strlen(old_token) && !strncmp(t1 + 1, old_token, tl) &&
+                fl == strlen(old_name) && !strncmp(fn, old_name, fl)) {
+                *t1 = 0;
+                fprintf(out, "%s\t%s\t%s\n", proc, new_token, new_name);
+                changed = 1;
+                continue;
+            }
+        }
+        fputs(line, out);
+    }
+    fclose(in);
+    fclose(out);
+    if (changed) rename(tmp, LIB_FILES);
+    else unlink(tmp);
 }
 
 /* Map every file that appeared in dest_dir during this job to its wp_id. */
@@ -4607,6 +4649,123 @@ static void sweep_archive_files(const char* dir) {
     closedir(d);
 }
 
+/* ---- retrospective Eglantine layout migration -------------------------------
+   Archives unpacked by older builds flattened every ROM into the folder chosen
+   by the job kind, so a "Base Game + Update" archive (like the Pokemon Let's
+   Go Eevee RAR) left its update .nsp in roms/ instead of updates/. On every
+   startup rewrite the two folders: files inside a nested Update folder or
+   clearly named as updates move to updates/, nested game files are flattened
+   into roms/, duplicate copies are dropped, empty folders are removed, and
+   LIB_FILES entries follow the moved files. Extracted loose dumps (folders
+   with exefs/romfs) are left completely alone. */
+
+static int unique_dest_name(const char* dir, const char* name, char* out, size_t cap) {
+    char p[760];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    struct stat st;
+    if (stat(p, &st) != 0) {
+        snprintf(out, cap, "%s", name);
+        return 0;
+    }
+    const char* dot = strrchr(name, '.');
+    size_t stem_len = dot ? (size_t)(dot - name) : strlen(name);
+    const char* ext = dot ? dot : "";
+    for (int n = 2; n < 100; n++) {
+        char cand[260];
+        snprintf(cand, sizeof cand, "%.*s (%d)%s", (int)stem_len, name, n, ext);
+        snprintf(p, sizeof p, "%s/%s", dir, cand);
+        if (stat(p, &st) != 0) {
+            snprintf(out, cap, "%s", cand);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int dir_has_extracted_game(const char* dir) {
+    char p[760];
+    struct stat st;
+    snprintf(p, sizeof p, "%s/exefs", dir);
+    if (stat(p, &st) == 0 && S_ISDIR(st.st_mode)) return 1;
+    snprintf(p, sizeof p, "%s/romfs", dir);
+    if (stat(p, &st) == 0 && S_ISDIR(st.st_mode)) return 1;
+    return 0;
+}
+
+static void migrate_walk(const char* root, const char* root_token, const char* dir, int depth, const char* rel,
+                         int* moved) {
+    if (depth > 5) return;
+    if (depth > 0 && dir_has_extracted_game(dir)) return;
+    DIR* d = opendir(dir);
+    if (!d) return;
+    struct dirent* e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char p[900];
+        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (!strcasecmp(e->d_name, "exefs") || !strcasecmp(e->d_name, "romfs")) continue;
+            char nrel[512];
+            if (rel && *rel) snprintf(nrel, sizeof nrel, "%s/%s", rel, e->d_name);
+            else snprintf(nrel, sizeof nrel, "%s", e->d_name);
+            migrate_walk(root, root_token, p, depth + 1, nrel, moved);
+            if (rmdir(p) == 0) slog("migrate: removed empty folder %s", p);
+            continue;
+        }
+        if (!S_ISREG(st.st_mode)) continue;
+        if (!is_rom_file(e->d_name)) continue;
+        char file_rel[600];
+        if (rel && *rel) snprintf(file_rel, sizeof file_rel, "%s/%s", rel, e->d_name);
+        else snprintf(file_rel, sizeof file_rel, "%s", e->d_name);
+        int cls = rom_path_classify(file_rel);
+        int in_updates = !strcmp(root_token, "updates");
+        /* Anything already under updates/ stays there; in roms/ only an
+           explicit update signal moves a file to updates/ (ambiguous files
+           are never yanked out of roms). */
+        int target_upd = in_updates ? 1 : (cls == 1);
+        const char* target_root = target_upd ? EGL_UPD : EGL_ROMS;
+        const char* target_token = target_upd ? "updates" : "roms";
+        char dst[900];
+        snprintf(dst, sizeof dst, "%s/%s", target_root, e->d_name);
+        if (!strcmp(p, dst)) continue; /* already in its final folder */
+        struct stat dstst;
+        if (stat(dst, &dstst) == 0 && S_ISREG(dstst.st_mode)) {
+            if (dstst.st_size == st.st_size) {
+                if (unlink(p) == 0) {
+                    slog("migrate: removed duplicate %s (already in %s)", p, target_root);
+                    lib_map_move(root_token, e->d_name, target_token, e->d_name);
+                    (*moved)++;
+                }
+                continue;
+            }
+            char uniq[260];
+            if (unique_dest_name(target_root, e->d_name, uniq, sizeof uniq) != 0) continue;
+            snprintf(dst, sizeof dst, "%s/%s", target_root, uniq);
+            if (move_file(p, dst) == 0) {
+                slog("migrate: moved %s -> %s", p, dst);
+                lib_map_move(root_token, e->d_name, target_token, uniq);
+                (*moved)++;
+            }
+        } else if (move_file(p, dst) == 0) {
+            slog("migrate: moved %s -> %s", p, dst);
+            lib_map_move(root_token, e->d_name, target_token, e->d_name);
+            (*moved)++;
+        }
+    }
+    closedir(d);
+}
+
+static void migrate_eglantine_layout(void) {
+    int moved = 0;
+    mkdir_p(EGL_ROMS);
+    mkdir_p(EGL_UPD);
+    migrate_walk(EGL_ROMS, "roms", EGL_ROMS, 0, "", &moved);
+    migrate_walk(EGL_UPD, "updates", EGL_UPD, 0, "", &moved);
+    if (moved > 0) slog("migrate: Eglantine layout fixed for %d file(s)", moved);
+}
+
 static void* job_thread_main(void* arg) {
     job_t* j = (job_t*)arg;
     int job_id = j->id;
@@ -4723,7 +4882,8 @@ static void* job_thread_main(void* arg) {
         return NULL;
     }
     if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
-    const char* dest_dir = (!strcmp(j->kind, "update") || !strcmp(j->kind, "dlc")) ? EGL_UPD : EGL_ROMS;
+    int job_is_update = (!strcmp(j->kind, "update") || !strcmp(j->kind, "dlc"));
+    const char* dest_dir = job_is_update ? EGL_UPD : EGL_ROMS;
     char archive_path[700];
     snprintf(archive_path, sizeof archive_path, DL_DIR "/%s", saved);
     pthread_mutex_lock(&g_jobs_lock);
@@ -4739,30 +4899,40 @@ static void* job_thread_main(void* arg) {
     j->dialog_opened = 0;
     pthread_mutex_unlock(&g_jobs_lock);
 
-    mkdir_p(dest_dir);
-    /* remember what is already in the folder so only this job's new files get
+    mkdir_p(EGL_ROMS);
+    mkdir_p(EGL_UPD);
+    /* remember what is already in both folders so only this job's new files get
        mapped to its wp id (Library delete / installed bookkeeping) */
     enum { PRE_MAX = 512 };
-    char (*before)[200] = calloc(PRE_MAX, 200);
-    int before_n = before ? lib_scan_names(dest_dir, before, PRE_MAX) : 0;
-    /* A direct .nsp/.xci/.nsz/.nup download is not an archive: move it as-is. */
+    char (*before_roms)[200] = calloc(PRE_MAX, 200);
+    char (*before_upds)[200] = calloc(PRE_MAX, 200);
+    int before_roms_n = before_roms ? lib_scan_names(EGL_ROMS, before_roms, PRE_MAX) : 0;
+    int before_upds_n = before_upds ? lib_scan_names(EGL_UPD, before_upds, PRE_MAX) : 0;
+    /* A direct .nsp/.xci/.nsz/.nup download is not an archive: move it as-is,
+       still routing an update-named file into updates/. */
     if (is_rom_file(saved)) {
+        int cls = rom_path_classify(saved);
+        int is_upd = cls >= 0 ? cls : job_is_update;
+        const char* target = is_upd ? EGL_UPD : EGL_ROMS;
         char dest[760];
-        snprintf(dest, sizeof dest, "%s/%s", dest_dir, saved);
+        snprintf(dest, sizeof dest, "%s/%s", target, saved);
         if (move_file(archive_path, dest) != 0) {
-            free(before);
+            free(before_roms);
+            free(before_upds);
             cleanup_download_files(job_id, saved);
             job_fail(j, "could not move the game into its Eglantine folder");
             return NULL;
         }
         cleanup_download_files(job_id, saved);
         slog("job %d: moved %s -> %s", job_id, saved, dest);
-        lib_map_add(j->wp_id, lib_dir_token(dest_dir), saved);
+        lib_map_add(j->wp_id, lib_dir_token(target), saved);
     } else {
         extract_req_t ex;
         memset(&ex, 0, sizeof ex);
         ex.archive_path = archive_path;
-        ex.dest_dir = dest_dir;
+        ex.dest_dir = EGL_ROMS;
+        ex.update_dir = EGL_UPD;
+        ex.default_update = job_is_update;
         ex.cancel = &j->cancel;
         ex.done_bytes = &j->got;
         ex.total_bytes = &j->total;
@@ -4772,22 +4942,25 @@ static void* job_thread_main(void* arg) {
         cleanup_download_files(job_id, saved);
         j->dialog_opened = 0;
         if (rc != 0) {
-            free(before);
+            free(before_roms);
+            free(before_upds);
             if (j->cancel) job_fail(j, "cancelled");
             else job_fail(j, ex.err[0] ? ex.err : "extraction failed");
             return NULL;
         }
-        slog("job %d: unpacked %s -> %s", job_id, saved, dest_dir);
-        if (before) lib_record_new_files(j->wp_id, dest_dir, before, before_n);
+        slog("job %d: unpacked %s -> %s + %s", job_id, saved, EGL_ROMS, EGL_UPD);
+        if (before_roms) lib_record_new_files(j->wp_id, EGL_ROMS, before_roms, before_roms_n);
+        if (before_upds) lib_record_new_files(j->wp_id, EGL_UPD, before_upds, before_upds_n);
     }
-    free(before);
+    free(before_roms);
+    free(before_upds);
     add_library_entry(j->wp_id, j->title);
     pthread_mutex_lock(&g_jobs_lock);
     j->state = JS_DONE;
     j->got = j->total > 0 ? j->total : 0;
     snprintf(j->message, sizeof j->message, "In Eglantine - reopen EglantinePS5 and open its Library");
     pthread_mutex_unlock(&g_jobs_lock);
-    slog("job %d: done (%s -> %s)", job_id, saved, dest_dir);
+    slog("job %d: done (%s)", job_id, saved);
     return NULL;
 }
 
@@ -6807,6 +6980,7 @@ int switchd_main(void) {
     sweep_download_dir();
     sweep_archive_files(EGL_ROMS);
     sweep_archive_files(EGL_UPD);
+    migrate_eglantine_layout();
     cleanup_legacy_switchstore();
     slog("switchd %s starting", SVC_VERSION);
     refresh_space();

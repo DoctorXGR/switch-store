@@ -60,10 +60,16 @@ long long now_ms(void);
 void cookies_apply_host(void* curl_handle, const char* host);
 void cookies_apply_browser(void* curl_handle, const char* url);
 
+/* Classify an archive entry path (folders + filename) or a ROM filename:
+   1 = update/DLC, 0 = game/base, -1 = no signal (caller decides by job kind). */
+int rom_path_classify(const char* path);
+
 /* Archive extraction (libarchive): returns 0 on success. */
 typedef struct {
     const char* archive_path;
-    const char* dest_dir;
+    const char* dest_dir;      /* games folder */
+    const char* update_dir;    /* updates/DLC folder; NULL -> dest_dir */
+    int default_update;        /* used when an entry has no path/name signal */
     volatile int* cancel;
     volatile long long* done_bytes;
     volatile long long* total_bytes;
