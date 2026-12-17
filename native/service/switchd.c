@@ -36,7 +36,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.14"
+#define SVC_VERSION "2.9.15"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -6006,6 +6006,88 @@ static void* update_loop_thread(void* arg) {
 #define DIAG_REPORT_FILE DATA_ROOT "/diag-report.log"
 #define DIAG_LAST_FILE DATA_ROOT "/diag-last.txt"
 
+#define INSTALL_ID_FILE DATA_ROOT "/install-id"
+
+static pthread_mutex_t g_install_id_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_install_id[64] = "";
+
+static int install_id_valid(const char* s) {
+    if (!s || strlen(s) != 36) return 0;
+    for (int i = 0; i < 36; i++) {
+        char c = s[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return 0;
+        } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void install_id_random(unsigned char b[16]) {
+    int ok = 0;
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (f) {
+        ok = fread(b, 1, 16, f) == 16;
+        fclose(f);
+    }
+    if (!ok) {
+        unsigned long long s = (unsigned long long)time(NULL) * 0x9E3779B97F4A7C15ULL;
+        s ^= (unsigned long long)now_ms() << 13;
+        s ^= (unsigned long long)getpid() * 0xBF58476D1CE4E5B9ULL;
+        s ^= (unsigned long long)(size_t)&s;
+        for (int i = 0; i < 16; i++) {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            b[i] = (unsigned char)((s * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+    }
+    b[6] = (unsigned char)((b[6] & 0x0F) | 0x40); /* UUID v4 */
+    b[8] = (unsigned char)((b[8] & 0x3F) | 0x80); /* RFC 4122 variant */
+}
+
+/* One random UUID per install, stored once in /data/switchstore/install-id.
+   The diagnostics report carries it so repeated reports from the same console
+   (boots, updates, periodic uploads) count as one install. */
+static const char* install_id_get(void) {
+    pthread_mutex_lock(&g_install_id_lock);
+    if (g_install_id[0]) {
+        pthread_mutex_unlock(&g_install_id_lock);
+        return g_install_id;
+    }
+    char id[64] = "";
+    FILE* f = fopen(INSTALL_ID_FILE, "r");
+    if (f) {
+        if (fgets(id, sizeof id, f)) {
+            size_t n = strlen(id);
+            while (n > 0 && (id[n - 1] == '\n' || id[n - 1] == '\r' || id[n - 1] == ' ' || id[n - 1] == '\t'))
+                id[--n] = 0;
+        }
+        fclose(f);
+    }
+    if (!install_id_valid(id)) {
+        unsigned char b[16];
+        install_id_random(b);
+        snprintf(id, sizeof id,
+                 "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                 b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                 b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+        mkdir_p(DATA_ROOT);
+        f = fopen(INSTALL_ID_FILE, "w");
+        if (f) {
+            fprintf(f, "%s\n", id);
+            fclose(f);
+            slog("install-id: created %s", id);
+        } else {
+            slog("install-id: cannot write %s (%d)", INSTALL_ID_FILE, errno);
+        }
+    }
+    snprintf(g_install_id, sizeof g_install_id, "%s", id);
+    pthread_mutex_unlock(&g_install_id_lock);
+    return g_install_id;
+}
+
 static pthread_mutex_t g_diag_lock = PTHREAD_MUTEX_INITIALIZER;
 static long long g_diag_last_ms = 0;
 static char g_diag_last_info[300] = "";
@@ -6179,11 +6261,12 @@ static void diag_upload_now(const char* reason_in) {
     snprintf(upd_version, sizeof upd_version, "%s", g_upd_version);
     pthread_mutex_unlock(&g_upd_lock);
 
+    const char* install_id = install_id_get();
     char msg[2000];
     snprintf(msg, sizeof msg,
-             "v%s reason=%s | games visible=%d total=%d excluded=%d pending=%d | crawling=%d page=%d/%d err=%s | update=%s %s | "
+             "id=%s | v%s reason=%s | games visible=%d total=%d excluded=%d pending=%d | crawling=%d page=%d/%d err=%s | update=%s %s | "
              "full logs are in the attached report",
-             SVC_VERSION, reason, visible, total, excluded, pending, g_crawling ? 1 : 0, g_crawl_page, g_crawl_pages,
+             install_id, SVC_VERSION, reason, visible, total, excluded, pending, g_crawling ? 1 : 0, g_crawl_page, g_crawl_pages,
              g_crawl_err[0] ? g_crawl_err : "-", upd_state[0] ? upd_state : "-", upd_version);
 
     mkdir_p(DATA_ROOT);
@@ -6197,7 +6280,8 @@ static void diag_upload_now(const char* reason_in) {
     struct tm* tmv = localtime(&t);
     char ts[32] = "";
     if (tmv) strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", tmv);
-    fprintf(out, "Switch Store diagnostic report\nversion=%s reason=%s time=%s\n", SVC_VERSION, reason, ts);
+    fprintf(out, "Switch Store diagnostic report\nversion=%s install-id=%s reason=%s time=%s\n",
+            SVC_VERSION, install_id, reason, ts);
     fprintf(out, "games: visible=%d total=%d excluded=%d pending=%d\n", visible, total, excluded, pending);
     fprintf(out, "crawl: running=%d page=%d/%d err=%s\nupdate: %s %s\n",
             g_crawling ? 1 : 0, g_crawl_page, g_crawl_pages, g_crawl_err, upd_state, upd_version);
@@ -6971,6 +7055,7 @@ static void* conn_thread(void* arg) {
 int switchd_main(void) {
     signal(SIGPIPE, SIG_IGN);
     mkdir_p(DATA_ROOT);
+    install_id_get();
     mkdir_p(COVERS_DIR);
     mkdir_p(POSTS_DIR);
     mkdir_p(DL_DIR);

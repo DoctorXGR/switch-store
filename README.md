@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.9.14-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.9.15-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99422-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-see%20LICENSE-lightgrey?style=flat-square)](LICENSE)
@@ -51,6 +51,11 @@ pages and files you ask it to, on your own network.
 
 ## Native PS5 app (`native/`)
 
+> **v2.9.15 - stable install id in reports, and time remaining (ETA) for downloads and unpacking.**
+> - **One count per console:** `switchd` writes a random UUID v4 once to `/data/switchstore/install-id` at first start (from `/dev/urandom`, with a time/pid fallback). The diagnostics report header now carries `install-id=<uuid>` and the report notification message starts with `id=<uuid> |`, so reports from the same console across boots, periodic uploads and updates count as one install.
+> - **ETA:** the app now shows how long until a game is done - "4m 10s left", "45s left", "1h 20m left" - on the Downloads screen rows, the detail job panel, the catalogue tile and the top-bar status line. Speed is tracked for unpacking too, and reset when a job changes phase so a download rate never leaks into the unpack estimate.
+> - Version 2.9.15 (`contentVersion` `02.009.015`).
+>
 > **v2.9.14 - archives with separate Base Game / Update folders are sorted automatically, including existing downloads.**
 > - **Folder-aware unpacking:** RARs/ZIPs/7z dumps like the phone-extracted *Pokemon Let's Go Eevee* RAR keep `... (Base Game)/...nsp` and `... (Update 1.0.2)/...nsp` in two folders. Extraction now classifies each entry from its folder chain and filename: update/DLC folders (`Update`, `UPD`, `Patch`, `DLC`, `Add-on`) and update-named files (`[UPD]`, `[v131072]`, `[v1.0.1]`, title id `...800`) go to `/data/eglantineps5/updates`; base-game folders (`Base`, `Base Game`) and base files (`[Base]`, `[v0]`, `...000`, `.nup` combined packages) go to `/data/eglantineps5/roms`. Entries with no signal follow the job kind, so a game download containing an update (or an update download containing the base game) places both correctly. Direct `.nsp/.xci/.nsz/.nup` downloads are routed the same way, and the Library file map records new files from both folders.
 > - **Retrospective migration:** every startup scans both Eglantine folders and fixes what older builds left behind - misplaced update files in `roms/` move to `updates/`, nested files from folder-preserving unzips are flattened, exact duplicates are removed (name collisions get a ` (2)` suffix instead of overwriting), empty folders are removed, and `library-files.tsv` entries follow the moved files. Extracted loose dumps (`exefs/`/`romfs/`) are untouched.

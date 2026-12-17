@@ -17,6 +17,21 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.9.15 changes
+
+- **Stable install id in diagnostic reports.** `switchd` writes a random UUID v4
+  once to `/data/switchstore/install-id` at first start (from `/dev/urandom`,
+  with a time/pid fallback) and reuses it. The report file header now carries
+  `install-id=<uuid>` (`version=... install-id=... reason=... time=...`) and the
+  ntfy message starts with `id=<uuid> |`, so reports from the same console
+  across boots, periodic uploads and updates count as one install.
+- **ETA for downloads and unpacking.** The app shows how long until a game is
+  done ("4m 10s left", "45s left", "1h 20m left") on the Downloads rows, the
+  detail job panel, the catalogue tile and the top-bar status line. The speed
+  estimate is now tracked while `extracting` too, and resets when a job changes
+  phase (`job_speed_code` / `speed_state`), so a download rate does not leak
+  into the unpack estimate.
+
 ## v2.9.14 changes
 
 - **Archive folder routing (Base Game / Update folders).** `extract.c` classifies

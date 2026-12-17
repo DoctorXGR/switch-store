@@ -35,7 +35,7 @@
 #include "browser_dialog.h"
 #include "audio.h"
 
-#define APP_VERSION "2.9.14"
+#define APP_VERSION "2.9.15"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is
@@ -163,6 +163,7 @@ typedef struct {
     double prev_got;
     unsigned int prev_ms;
     double speed;
+    char speed_state[24]; /* state the speed was measured in (reset on change) */
 } dl_item_t;
 
 typedef struct { char name[200]; long long size; } egl_entry_t;
@@ -310,6 +311,7 @@ typedef struct {
     double job_speed;
     double job_prev_got;
     unsigned int job_prev_ms;
+    int job_speed_code; /* state code the speed was measured in */
     unsigned int job_last_poll;
     int job_dialog_attempted;
     int dialog_cancel_sent;
@@ -464,6 +466,30 @@ static void fmt_bytes(double b, char* out, size_t cap) {
     if (i == 0) snprintf(out, cap, "%.0f %s", b, units[i]);
     else if (b >= 100.0) snprintf(out, cap, "%.0f %s", b, units[i]);
     else snprintf(out, cap, "%.1f %s", b, units[i]);
+}
+
+/* Remaining time from bytes left and a bytes/sec speed (download or unpack).
+   Writes "45s left", "3m 20s left" or "1h 05m left"; returns 0 and leaves
+   out empty when there is no usable estimate. */
+static int fmt_eta(double left_bytes, double speed, char* out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    if (!out || cap < 8 || left_bytes <= 0 || speed <= 0) return 0;
+    double secs = left_bytes / speed;
+    if (secs < 0.5) secs = 0.5;
+    if (secs > 99.0 * 3600.0) return 0;
+    int s = (int)(secs + 0.5);
+    if (s < 60) {
+        snprintf(out, cap, "%ds left", s);
+    } else if (s < 3600) {
+        int m = s / 60, r = s % 60;
+        if (r) snprintf(out, cap, "%dm %ds left", m, r);
+        else snprintf(out, cap, "%dm left", m);
+    } else {
+        int h = s / 3600, m = (s % 3600) / 60;
+        if (m) snprintf(out, cap, "%dh %dm left", h, m);
+        else snprintf(out, cap, "%dh left", h);
+    }
+    return 1;
 }
 
 static const char* MONTHS[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
@@ -2056,6 +2082,7 @@ static void consume_job(job_t* j) {
             app.job_total = 0;
             app.job_speed = 0;
             app.job_prev_got = 0;
+            app.job_speed_code = 0;
             app.job_prev_ms = SDL_GetTicks();
             app.job_last_poll = 0;
             app.job_poll_fails = 0;
@@ -2087,7 +2114,13 @@ static void consume_job(job_t* j) {
             if (j->r_browser[0]) snprintf(app.job_browser, sizeof app.job_browser, "%s", j->r_browser);
             if (j->r_saved[0]) snprintf(app.job_saved, sizeof app.job_saved, "%s", j->r_saved);
             unsigned int now = SDL_GetTicks();
-            if (j->r_state_code == 3) {
+            if (j->r_state_code == 3 || j->r_state_code == 4) {
+                if (app.job_speed_code != j->r_state_code) {
+                    app.job_speed_code = j->r_state_code;
+                    app.job_speed = 0;
+                    app.job_prev_got = j->r_got;
+                    app.job_prev_ms = now;
+                }
                 double dt = (now - app.job_prev_ms) / 1000.0;
                 if (dt > 0.2) {
                     double speed = (j->r_got - app.job_prev_got) / dt;
@@ -2096,6 +2129,9 @@ static void consume_job(job_t* j) {
                     app.job_prev_got = j->r_got;
                     app.job_prev_ms = now;
                 }
+            } else {
+                app.job_speed_code = 0;
+                app.job_speed = 0;
             }
             app.job_got = j->r_got;
             app.job_total = j->r_total;
@@ -2140,7 +2176,9 @@ static void consume_job(job_t* j) {
                     src->prev_got = old->prev_got;
                     src->prev_ms = old->prev_ms;
                     src->speed = old->speed;
-                    if (!strcmp(src->state, "downloading")) {
+                    snprintf(src->speed_state, sizeof src->speed_state, "%s", old->speed_state);
+                    int moving = (!strcmp(src->state, "downloading") || !strcmp(src->state, "extracting"));
+                    if (moving && !strcmp(old->speed_state, src->state)) {
                         double dt = (now - src->prev_ms) / 1000.0;
                         if (dt > 0.2) {
                             double sp = (src->got - src->prev_got) / dt;
@@ -2153,11 +2191,14 @@ static void consume_job(job_t* j) {
                         src->speed = 0;
                         src->prev_ms = now;
                         src->prev_got = src->got;
+                        snprintf(src->speed_state, sizeof src->speed_state, "%s", moving ? src->state : "");
                     }
                 } else {
                     src->prev_got = src->got;
                     src->prev_ms = now;
                     src->speed = 0;
+                    snprintf(src->speed_state, sizeof src->speed_state, "%s",
+                             (!strcmp(src->state, "downloading") || !strcmp(src->state, "extracting")) ? src->state : "");
                 }
                 if (strcmp(src->state, "done") && strcmp(src->state, "failed") && strcmp(src->state, "cancelled"))
                     active++;
@@ -2638,7 +2679,12 @@ static void draw_topbar(void) {
         } else if (app.job_state[0] && !strcmp(app.job_state, "downloading") && app.job_total > 0) {
             dl_active = 1;
             snprintf(l1, sizeof l1, "ONLINE  Β·  %s GAMES", num);
-            snprintf(l2, sizeof l2, "downloading on console  Β·  %d%%", (int)(100.0 * app.job_got / app.job_total));
+            char eta[32] = "";
+            fmt_eta(app.job_total - app.job_got, app.job_speed, eta, sizeof eta);
+            if (eta[0])
+                snprintf(l2, sizeof l2, "downloading on console  Β·  %d%%  Β·  %s", (int)(100.0 * app.job_got / app.job_total), eta);
+            else
+                snprintf(l2, sizeof l2, "downloading on console  Β·  %d%%", (int)(100.0 * app.job_got / app.job_total));
         } else if (app.job_state[0] && !strcmp(app.job_state, "paused")) {
             snprintf(l1, sizeof l1, "ONLINE  Β·  %s GAMES", num);
             snprintf(l2, sizeof l2, "download paused  Β·  open Downloads to resume or cancel");
@@ -2965,7 +3011,10 @@ static void draw_catalog(void) {
                     snprintf(line2, sizeof line2, "Resolving linkβ€¦");
                 else if (!strcmp(app.job_state, "downloading")) {
                     int pct = app.job_total > 0 ? (int)(100.0 * app.job_got / app.job_total) : 0;
-                    snprintf(line2, sizeof line2, "Downloading  %d%%", pct);
+                    char eta[32] = "";
+                    fmt_eta(app.job_total - app.job_got, app.job_speed, eta, sizeof eta);
+                    if (eta[0]) snprintf(line2, sizeof line2, "Downloading  %d%%  Β·  %s", pct, eta);
+                    else snprintf(line2, sizeof line2, "Downloading  %d%%", pct);
                 } else if (!strcmp(app.job_state, "extracting"))
                     snprintf(line2, sizeof line2, "Unpackingβ€¦");
                 else if (!strcmp(app.job_state, "paused"))
@@ -3181,9 +3230,11 @@ static void draw_job_panel(int x, int y, int w, int h) {
         fmt_bytes(app.job_got, a, sizeof a);
         fmt_bytes(app.job_total, b, sizeof b);
         if (app.job_speed > 0) {
-            char sp[32];
+            char sp[32], eta[32] = "";
             fmt_bytes(app.job_speed, sp, sizeof sp);
-            snprintf(line, sizeof line, "%s  Β·  %s / %s  Β·  %s/s", app.job_saved[0] ? app.job_saved : "Downloading", a, b, sp);
+            fmt_eta(app.job_total - app.job_got, app.job_speed, eta, sizeof eta);
+            snprintf(line, sizeof line, "%s  Β·  %s / %s  Β·  %s/s%s%s", app.job_saved[0] ? app.job_saved : "Downloading",
+                     a, b, sp, eta[0] ? "  Β·  " : "", eta);
         } else {
             snprintf(line, sizeof line, "%s  Β·  %s / %s", app.job_saved[0] ? app.job_saved : "Downloading", a, b);
         }
@@ -3200,7 +3251,10 @@ static void draw_job_panel(int x, int y, int w, int h) {
         char a[32], b[32];
         fmt_bytes(app.job_got, a, sizeof a);
         fmt_bytes(app.job_total, b, sizeof b);
-        snprintf(line, sizeof line, "%s  Β·  %s / %s", app.job_saved[0] ? app.job_saved : "Unpacking", a, b);
+        char eta[32] = "";
+        fmt_eta(app.job_total - app.job_got, app.job_speed, eta, sizeof eta);
+        snprintf(line, sizeof line, "%s  Β·  %s / %s%s%s", app.job_saved[0] ? app.job_saved : "Unpacking", a, b,
+                 eta[0] ? "  Β·  " : "", eta);
         ui_text_clip(F_SMALL, tx, y + 132, innerw, line, C_TEXT3);
     } else if (!strcmp(st, "paused")) {
         ui_text(F_TITLE, tx, ty, "Paused", C_AMBER);
@@ -3918,23 +3972,27 @@ static void draw_downloads(void) {
             char line[440];
             line[0] = 0;
             if (!strcmp(d->state, "downloading")) {
-                char a[32], b[32];
+                char a[32], b[32], eta[32] = "";
                 fmt_bytes(d->got, a, sizeof a);
                 fmt_bytes(d->total, b, sizeof b);
+                fmt_eta(d->total - d->got, d->speed, eta, sizeof eta);
                 if (d->total > 0 && d->speed > 0) {
                     char sp[32];
                     fmt_bytes(d->speed, sp, sizeof sp);
-                    snprintf(line, sizeof line, "%s  Β·  %s / %s  Β·  %s/s%s%s", d->saved[0] ? d->saved : "Downloading", a, b, sp,
+                    snprintf(line, sizeof line, "%s  Β·  %s / %s  Β·  %s/s%s%s%s%s", d->saved[0] ? d->saved : "Downloading", a, b, sp,
+                             eta[0] ? "  Β·  " : "", eta,
                              d->host[0] ? "  Β·  " : "", d->host);
                 } else {
                     snprintf(line, sizeof line, "%s  Β·  %s / %s%s%s", d->saved[0] ? d->saved : "Downloading", a, b,
                              d->host[0] ? "  Β·  " : "", d->host);
                 }
             } else if (!strcmp(d->state, "extracting")) {
-                char a[32], b[32];
+                char a[32], b[32], eta[32] = "";
                 fmt_bytes(d->got, a, sizeof a);
                 fmt_bytes(d->total, b, sizeof b);
-                snprintf(line, sizeof line, "Unpacking %s  Β·  %s / %s", d->saved[0] ? d->saved : "archive", a, b);
+                fmt_eta(d->total - d->got, d->speed, eta, sizeof eta);
+                snprintf(line, sizeof line, "Unpacking %s  Β·  %s / %s%s%s", d->saved[0] ? d->saved : "archive", a, b,
+                         eta[0] ? "  Β·  " : "", eta);
             } else if (!strcmp(d->state, "paused")) {
                 char a[32], b[32];
                 fmt_bytes(d->got, a, sizeof a);
