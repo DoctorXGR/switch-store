@@ -35,7 +35,7 @@
 #include "browser_dialog.h"
 #include "audio.h"
 
-#define APP_VERSION "2.9.12"
+#define APP_VERSION "2.9.13"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is
@@ -187,6 +187,7 @@ typedef struct job {
 
     /* status */
     int s_catalog, s_crawling, s_cpage, s_cpages, s_ctotal, s_installed;
+    int s_cretyring;
     int s_verifying, s_vpending, s_cattotal;
     char s_version[24];
     double s_free, s_total;
@@ -253,6 +254,7 @@ typedef struct {
 
     /* status */
     int catalog_count, crawling, crawl_page, crawl_pages, crawl_total, installed_count;
+    int crawl_retrying;
     int verifying, verify_pending, catalog_total;
     char crawl_err[200];
     double free_bytes, total_bytes;
@@ -703,6 +705,7 @@ static int thread_main(void* arg) {
                 snprintf(j->s_version, sizeof j->s_version, "%s", jstr(jget(root, "version"), ""));
                 j->s_catalog = jint(jget(root, "catalog"), 0);
                 j->s_crawling = jbool(jget(root, "crawling"), 0);
+                j->s_cretyring = jbool(jget(root, "crawlRetrying"), 0);
                 j->s_cpage = jint(jget(root, "crawlPage"), 0);
                 j->s_cpages = jint(jget(root, "crawlPages"), 0);
                 j->s_ctotal = jint(jget(root, "crawlTotal"), 0);
@@ -1847,6 +1850,7 @@ static void consume_job(job_t* j) {
             int prev_catalog_count = app.catalog_count;
             app.catalog_count = j->s_catalog;
             app.crawling = j->s_crawling;
+            app.crawl_retrying = j->s_cretyring;
             app.crawl_page = j->s_cpage;
             app.crawl_pages = j->s_cpages;
             app.crawl_total = j->s_ctotal;
@@ -2371,6 +2375,21 @@ static void draw_progress_pill(int x, int y, int w, int h, double frac, uint32_t
     }
 }
 
+/* Indeterminate progress: a soft pill sliding inside the track. Used while
+   the browser is waiting on the service/retrying rather than advancing pages,
+   so it never looks like a frozen 100%-full bar. */
+static void draw_progress_indeterminate(int x, int y, int w, int h, uint32_t col) {
+    if (w <= 0 || h <= 0) return;
+    ui_round_rect(x, y, w, h, h / 2, 0x24FFFFFFu);
+    int sw = w / 3;
+    if (sw < h * 2) sw = h * 2;
+    if (sw > w) sw = w;
+    int span = w - sw;
+    double t = 0.5 - 0.5 * cos(now_sec() * 2.4);
+    int sx = x + (int)((double)span * t + 0.5);
+    ui_round_rect(sx, y, sw, h, h / 2, col);
+}
+
 /* ------------------------------------------------------------------ controller glyphs + hints */
 
 enum {
@@ -2608,7 +2627,10 @@ static void draw_topbar(void) {
         if (app.crawling) {
             dot = C_AMBER;
             snprintf(l1, sizeof l1, "SYNCING  Β·  PAGE %d / %d", app.crawl_page, app.crawl_pages);
-            snprintf(l2, sizeof l2, "fetching the console catalogue");
+            if (app.crawl_retrying)
+                snprintf(l2, sizeof l2, "catalogue connection problem - retrying automatically");
+            else
+                snprintf(l2, sizeof l2, "fetching the console catalogue");
         } else if (app.verifying && app.verify_pending > 0) {
             dot = C_AMBER;
             snprintf(l1, sizeof l1, "ONLINE  Β·  %s GAMES", num);
@@ -2653,9 +2675,13 @@ static void draw_topbar(void) {
     ui_text_right(F_SM, 1820, 25, l1, C_TEXT2);
     ui_circle((float)(1820 - w1 - 16), 25.0f + (float)ui_text_h(F_SM) * 0.5f + 1.0f, 5.0f, dot);
     ui_text_right(F_SMALL, 1820, 58, l2, C_TEXT3);
-    if (app.online && app.crawling && app.crawl_pages > 0) {
+    if (app.online && app.crawling && app.crawl_pages > 0 && !app.crawl_retrying &&
+        app.crawl_page < app.crawl_pages) {
         int pw = 420, px = 1820 - pw, py = 86;
         draw_progress_pill(px, py, pw, 4, (double)app.crawl_page / (double)app.crawl_pages, C_WHITE);
+    } else if (app.online && app.crawling) {
+        int pw = 420, px = 1820 - pw, py = 86;
+        draw_progress_indeterminate(px, py, pw, 4, C_WHITE);
     } else if (dl_active) {
         int pw = 420, px = 1820 - pw, py = 86;
         draw_progress_pill(px, py, pw, 4, app.job_got / app.job_total, C_GREEN);
@@ -2853,11 +2879,26 @@ static void draw_catalog(void) {
             ui_text_center(F_SM, 1110, 528, "Press L3 to change or clear the search.", C_TEXT3);
         } else if (app.catalog_count == 0 && app.crawling) {
             ui_text_center(F_H1, 1110, 430, "Building the console catalogue", C_TEXT);
-            char line[128];
-            snprintf(line, sizeof line, "page %d / %d", app.crawl_page, app.crawl_pages);
-            ui_text_center(F_SM, 1110, 500, line, C_TEXT2);
-            draw_progress_pill(810, 550, 600, 10, app.crawl_pages > 0 ? (double)app.crawl_page / app.crawl_pages : 0, C_WHITE);
-            ui_text_center(F_SMALL, 1110, 584, "Games and cover art are fetched directly on the console.", C_TEXT3);
+            if (app.crawl_retrying) {
+                ui_text_center(F_SM, 1110, 500,
+                               app.crawl_err[0] ? "Connection problem - retrying automatically" : "Retrying...",
+                               C_TEXT2);
+                if (app.crawl_err[0])
+                    ui_text_center(F_SMALL, 1110, 536, app.crawl_err, C_AMBER);
+                draw_progress_indeterminate(810, 590, 600, 10, C_WHITE);
+                ui_text_center(F_SMALL, 1110, 640, "The store retries by itself - no need to restart the app.", C_TEXT3);
+            } else if (app.crawl_pages > 0 && app.crawl_page < app.crawl_pages) {
+                char line[128];
+                snprintf(line, sizeof line, "page %d / %d", app.crawl_page, app.crawl_pages);
+                ui_text_center(F_SM, 1110, 500, line, C_TEXT2);
+                draw_progress_pill(810, 550, 600, 10, (double)app.crawl_page / app.crawl_pages, C_WHITE);
+                if (app.crawl_err[0]) ui_text_center(F_SMALL, 1110, 584, app.crawl_err, C_AMBER);
+                else ui_text_center(F_SMALL, 1110, 584, "Games and cover art are fetched directly on the console.", C_TEXT3);
+            } else {
+                ui_text_center(F_SM, 1110, 500, "starting the sources...", C_TEXT2);
+                draw_progress_indeterminate(810, 550, 600, 10, C_WHITE);
+                ui_text_center(F_SMALL, 1110, 584, "Games and cover art are fetched directly on the console.", C_TEXT3);
+            }
         } else if (app.catalog_count == 0 && (app.verifying || app.verify_pending > 0)) {
             ui_text_center(F_H1, 1110, 430, "Checking game links on console", C_TEXT);
             char line[128];
@@ -3898,7 +3939,7 @@ static void draw_downloads(void) {
                 char a[32], b[32];
                 fmt_bytes(d->got, a, sizeof a);
                 fmt_bytes(d->total, b, sizeof b);
-                snprintf(line, sizeof line, "Paused  Β·  %s / %s%s%s  Β·  Cross to resume  Β·  Square to cancel",
+                snprintf(line, sizeof line, "Paused  Β·  %s / %s%s%s  Β·  Cross to resume  Β·  Triangle to cancel",
                          a, b, d->host[0] ? "  Β·  " : "", d->host);
             } else if (!strcmp(d->state, "done")) {
                 snprintf(line, sizeof line, "%s%s%s", d->saved[0] ? d->saved : "Saved", d->saved[0] ? "  Β·  " : "",
@@ -3933,7 +3974,7 @@ static void draw_downloads(void) {
         else if (!strcmp(st, "paused"))
             hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Resume"};
         if (strcmp(st, "done") && strcmp(st, "failed") && strcmp(st, "cancelled"))
-            hints[nh++] = (hint_t){BTN_SQUARE, BTN_NONE, "Cancel"};
+            hints[nh++] = (hint_t){BTN_TRIANGLE, BTN_NONE, "Cancel"};
         if (app.ndl > 1) hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Select"};
     }
     hints[nh++] = (hint_t){BTN_OPTIONS, BTN_NONE, "Library"};
@@ -4112,7 +4153,10 @@ static void handle_downloads_input(void) {
         else if (!strcmp(d->state, "paused"))
             request_resume_job(d->id);
     }
-    if (g_hits[PB_X]) {
+    /* Triangle cancels the selected job; Square stays the global Downloads
+       shortcut. (Double-tapping Square from the catalogue used to land here
+       as a second Square press and cancel the download by accident.) */
+    if (g_hits[PB_Y]) {
         if (strcmp(d->state, "done") && strcmp(d->state, "failed") && strcmp(d->state, "cancelled"))
             request_job_ctl(J_CANCEL, d->id);
     }

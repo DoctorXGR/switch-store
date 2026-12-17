@@ -36,7 +36,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.12"
+#define SVC_VERSION "2.9.13"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -387,6 +387,32 @@ static void curl_wd_clear(CURL* c) {
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 1L);
 }
 
+/* DNS-over-HTTPS A lookup lives further down (next to the download gateway
+   fallback). curl_get_mem / vcurl_get / probe_wp_totals_url use it too when a
+   console's DNS cannot resolve a catalogue host: the store then relies on the
+   same real Cloudflare/Google A records and pins libcurl to them. */
+static int doh_lookup_a(const char* host, char ips[][48], int max_ips);
+static int dl_url_host(const char* url, char* out, size_t cap);
+
+/* Build a CURLOPT_RESOLVE list for url's host from DoH, or NULL. */
+static struct curl_slist* doh_pin_list(const char* url, int* out_n) {
+    if (out_n) *out_n = 0;
+    char host[128] = {0};
+    if (!dl_url_host(url, host, sizeof host)) return NULL;
+    char ips[8][48];
+    int n = doh_lookup_a(host, ips, 8);
+    if (n <= 0) return NULL;
+    int port = !strncasecmp(url, "https://", 8) ? 443 : 80;
+    struct curl_slist* list = NULL;
+    for (int i = 0; i < n; i++) {
+        char rule[200];
+        snprintf(rule, sizeof rule, "%s:%d:%s", host, port, ips[i]);
+        list = curl_slist_append(list, rule);
+    }
+    if (out_n) *out_n = n;
+    return list;
+}
+
 /* GET a URL into memory. Returns 0 on transport success (check *status). */
 static int curl_get_mem(const char* url, char** out, size_t* outlen, long* status, int timeout, size_t maxbytes) {
     *out = NULL;
@@ -404,13 +430,16 @@ static int curl_get_mem(const char* url, char** out, size_t* outlen, long* statu
     char ebuf[CURL_ERROR_SIZE];
     CURLcode rc = CURLE_OK;
     long st = 0;
-    for (int attempt = 0; attempt < 2; attempt++) {
+    int ua_tried = 0, doh_tried = 0;
+    struct curl_slist* pin = NULL;
+    for (int iter = 0; iter < 4; iter++) {
         m.len = 0;
         m.data[0] = 0;
         ebuf[0] = 0;
-        curl_easy_setopt(c, CURLOPT_USERAGENT, attempt ? UA_SIMPLE : UA_CHROME);
+        curl_easy_setopt(c, CURLOPT_USERAGENT, ua_tried ? UA_SIMPLE : UA_CHROME);
         curl_easy_setopt(c, CURLOPT_TIMEOUT, (long)timeout);
         curl_easy_setopt(c, CURLOPT_URL, url);
+        if (pin) curl_easy_setopt(c, CURLOPT_RESOLVE, pin);
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
         curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
         curl_easy_setopt(c, CURLOPT_ERRORBUFFER, ebuf);
@@ -418,18 +447,34 @@ static int curl_get_mem(const char* url, char** out, size_t* outlen, long* statu
         curl_wd_apply(c, &wd, timeout + 15);
         rc = curl_easy_perform(c);
         curl_wd_clear(c);
+        if (pin) {
+            curl_easy_setopt(c, CURLOPT_RESOLVE, NULL);
+            curl_slist_free_all(pin);
+            pin = NULL;
+        }
         if (rc == CURLE_ABORTED_BY_CALLBACK)
             slog("curl_get_mem: watchdog aborted a stalled transfer after %ds url=%.140s", timeout + 15, url);
         st = 0;
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
         curl_easy_setopt(c, CURLOPT_ERRORBUFFER, NULL);
-        if (rc == CURLE_OK && attempt == 0 && (st == 403 || st == 429 || st == 502 || st == 503)) {
+        if (rc == CURLE_COULDNT_RESOLVE_HOST && !doh_tried) {
+            doh_tried = 1;
+            int n = 0;
+            pin = doh_pin_list(url, &n);
+            if (pin) {
+                slog("curl_get_mem: DNS failed for url, retrying pinned to %d DoH address(es) url=%.140s", n, url);
+                continue;
+            }
+        }
+        if (rc == CURLE_OK && !ua_tried && (st == 403 || st == 429 || st == 502 || st == 503)) {
+            ua_tried = 1;
             slog("curl_get_mem: HTTP %ld with primary UA, retrying with fallback UA url=%.140s", st, url);
             continue;
         }
         break;
     }
     curl_easy_setopt(c, CURLOPT_USERAGENT, UA_CHROME);
+    curl_easy_setopt(c, CURLOPT_RESOLVE, NULL);
     curl_pool_release(c);
     if (status) *status = st;
     if (rc != CURLE_OK) {
@@ -494,27 +539,46 @@ static int vcurl_get(vcurl_t* v, const char* url, char** out, size_t* outlen, lo
     if (status) *status = 0;
     CURLcode rc = CURLE_OK;
     long st = 0;
-    for (int attempt = 0; attempt < 2; attempt++) {
+    int ua_tried = 0, doh_tried = 0;
+    struct curl_slist* pin = NULL;
+    for (int iter = 0; iter < 4; iter++) {
         v->m.len = 0;
         v->m.data[0] = 0;
-        curl_easy_setopt(v->c, CURLOPT_USERAGENT, attempt ? UA_SIMPLE : UA_CHROME);
+        curl_easy_setopt(v->c, CURLOPT_USERAGENT, ua_tried ? UA_SIMPLE : UA_CHROME);
         curl_easy_setopt(v->c, CURLOPT_URL, url);
         curl_easy_setopt(v->c, CURLOPT_TIMEOUT, (long)timeout);
+        if (pin) curl_easy_setopt(v->c, CURLOPT_RESOLVE, pin);
         curl_wd_t wd;
         curl_wd_apply(v->c, &wd, timeout + 15);
         rc = curl_easy_perform(v->c);
         curl_wd_clear(v->c);
+        if (pin) {
+            curl_easy_setopt(v->c, CURLOPT_RESOLVE, NULL);
+            curl_slist_free_all(pin);
+            pin = NULL;
+        }
         if (rc == CURLE_ABORTED_BY_CALLBACK)
             slog("vcurl_get: watchdog aborted a stalled transfer after %ds url=%.140s", timeout + 15, url);
         st = 0;
         curl_easy_getinfo(v->c, CURLINFO_RESPONSE_CODE, &st);
-        if (rc == CURLE_OK && attempt == 0 && (st == 403 || st == 429 || st == 502 || st == 503)) {
+        if (rc == CURLE_COULDNT_RESOLVE_HOST && !doh_tried) {
+            doh_tried = 1;
+            int n = 0;
+            pin = doh_pin_list(url, &n);
+            if (pin) {
+                slog("vcurl_get: DNS failed for url, retrying pinned to %d DoH address(es) url=%.140s", n, url);
+                continue;
+            }
+        }
+        if (rc == CURLE_OK && !ua_tried && (st == 403 || st == 429 || st == 502 || st == 503)) {
+            ua_tried = 1;
             slog("vcurl_get: HTTP %ld with primary UA, retrying with fallback UA url=%.140s", st, url);
             continue;
         }
         break;
     }
     curl_easy_setopt(v->c, CURLOPT_USERAGENT, UA_CHROME);
+    curl_easy_setopt(v->c, CURLOPT_RESOLVE, NULL);
     if (status) *status = st;
     if (rc != CURLE_OK) {
         slog("vcurl_get: rc=%d (%s) url=%.140s", (int)rc, curl_easy_strerror(rc), url);
@@ -565,6 +629,7 @@ static game_t* g_games = NULL;
 static int g_ngames = 0, g_cap = 0;
 static pthread_mutex_t g_cat_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int g_crawling = 0;
+static volatile int g_crawl_retrying = 0; /* empty crawl is about to retry */
 static volatile int g_crawl_page = 0, g_crawl_pages = 0, g_crawl_total = 0;
 static char g_crawl_err[200] = {0};
 static volatile int g_crawl_failed = 0;
@@ -1076,25 +1141,46 @@ static void probe_wp_totals_url(const char* url, wp_totals_t* t) {
     curl_easy_setopt(c, CURLOPT_HEADERDATA, t);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
-    for (int attempt = 0; attempt < 2; attempt++) {
+    int ua_tried = 0, doh_tried = 0;
+    struct curl_slist* pin = NULL;
+    for (int iter = 0; iter < 4; iter++) {
         t->total = 0;
         t->pages = 0;
         m.len = 0;
         m.data[0] = 0;
-        curl_easy_setopt(c, CURLOPT_USERAGENT, attempt ? UA_SIMPLE : UA_CHROME);
+        curl_easy_setopt(c, CURLOPT_USERAGENT, ua_tried ? UA_SIMPLE : UA_CHROME);
         curl_easy_setopt(c, CURLOPT_URL, url);
+        if (pin) curl_easy_setopt(c, CURLOPT_RESOLVE, pin);
         curl_wd_t wd;
         curl_wd_apply(c, &wd, 10 + 8);
         CURLcode prc = curl_easy_perform(c);
         curl_wd_clear(c);
+        if (pin) {
+            curl_easy_setopt(c, CURLOPT_RESOLVE, NULL);
+            curl_slist_free_all(pin);
+            pin = NULL;
+        }
         if (prc == CURLE_ABORTED_BY_CALLBACK)
             slog("probe: watchdog aborted a stalled transfer url=%.120s", url);
         long st = 0;
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
-        if (prc == CURLE_OK && attempt == 0 && (st == 403 || st == 429 || st == 502 || st == 503)) continue;
+        if (prc == CURLE_COULDNT_RESOLVE_HOST && !doh_tried) {
+            doh_tried = 1;
+            int n = 0;
+            pin = doh_pin_list(url, &n);
+            if (pin) {
+                slog("probe: DNS failed for url, retrying pinned to %d DoH address(es) url=%.120s", n, url);
+                continue;
+            }
+        }
+        if (prc == CURLE_OK && !ua_tried && (st == 403 || st == 429 || st == 502 || st == 503)) {
+            ua_tried = 1;
+            continue;
+        }
         break;
     }
     curl_easy_setopt(c, CURLOPT_USERAGENT, UA_CHROME);
+    curl_easy_setopt(c, CURLOPT_RESOLVE, NULL);
     curl_dispose(c);
     free(m.data);
 }
@@ -1859,6 +1945,7 @@ static void* crawl_thread(void* arg) {
     crawl_job_t* pend = (crawl_job_t*)malloc(sizeof(crawl_job_t) * CRAWL_JOBS_MAX);
     for (;;) {
         g_crawling = 1;
+        g_crawl_retrying = 0;
         g_crawl_err[0] = 0;
         g_crawl_failed = 0;
         int existing = 0;
@@ -1877,6 +1964,7 @@ static void* crawl_thread(void* arg) {
            pages again when a complete crawl just finished two minutes ago. */
         if (age >= 0 && age < 120) {
             slog("crawl skipped: refreshed %llds ago", age);
+            g_crawl_retrying = 0;
             g_crawling = 0;
             free(pend);
             return NULL;
@@ -2002,38 +2090,59 @@ static void* crawl_thread(void* arg) {
             int nfail = g_cjob_nfailed;
             pthread_mutex_unlock(&g_cjob_lock);
             slog("crawl done: %d games (%d failed pages)", total, nfail);
-            if (total == 0) break;
-            if (nfail == 0) {
+            if (total > 0 && nfail == 0) {
                 crawl_marker_write();
                 crawl_pending_save(NULL, 0);
                 g_crawl_err[0] = 0;
+                g_crawl_retrying = 0;
                 diag_trigger_async("crawl-done");
                 g_crawling = 0;
                 free(pend);
                 return NULL;
             }
-            /* Partial crawl: retry ONLY the failed pages (not the whole crawl)
-               a couple of times so a transient source failure heals without
-               hammering every source again. */
-            if (repair_rounds < 2) {
+            /* Failed pages: retry ONLY those jobs a couple of times so a
+               transient source failure heals without hammering every source
+               again. This applies to an empty bootstrap too (all probes down,
+               the 5 bootstrap pages failed) - previously that case skipped
+               the repair rounds and sat on "page 5/5" until the 8-30 s sleep. */
+            if (nfail > 0 && repair_rounds < 2) {
                 repair_rounds++;
                 int wait_s = 6 * repair_rounds;
-                slog("crawl incomplete (%d failed pages) - retrying just those in %ds (round %d)",
-                     nfail, wait_s, repair_rounds);
+                if (total == 0)
+                    slog("crawl failed (%d failed pages, 0 games) - retrying those in %ds (round %d)",
+                         nfail, wait_s, repair_rounds);
+                else
+                    slog("crawl incomplete (%d failed pages) - retrying just those in %ds (round %d)",
+                         nfail, wait_s, repair_rounds);
+                pthread_mutex_lock(&g_cjob_lock);
+                g_crawl_retrying = 1;
+                g_crawl_page = 0;
+                g_crawl_pages = 0;
+                pthread_mutex_unlock(&g_cjob_lock);
                 sleep(wait_s);
                 crawl_requeue_failed();
+                g_crawl_retrying = 0;
                 continue;
             }
             break;
         }
         if (total == 0) {
             /* Network may not be up yet at boot, or every source was blocked
-               for a moment: keep retrying instead of leaving an empty store. */
+               for a moment: keep retrying instead of leaving an empty store.
+               Reset the progress counters and flag the retry so the app shows
+               an indeterminate "retrying" state instead of a full 5/5 bar
+               that looks frozen. */
             empty_retries++;
-            slog("catalogue is empty; retrying in %ds (attempt %d)",
-                 empty_retries < 4 ? 8 : 30, empty_retries);
+            int wait_s = empty_retries < 4 ? 8 : 30;
+            pthread_mutex_lock(&g_cjob_lock);
+            g_crawl_page = 0;
+            g_crawl_pages = 0;
+            g_crawling = 1;
+            g_crawl_retrying = 1;
+            pthread_mutex_unlock(&g_cjob_lock);
+            slog("catalogue is empty; retrying in %ds (attempt %d)", wait_s, empty_retries);
             diag_trigger_async("crawl-empty");
-            sleep(empty_retries < 4 ? 8 : 30);
+            sleep(wait_s);
             continue;
         }
         /* A few pages still failed after the repair rounds: keep everything we
@@ -2048,6 +2157,7 @@ static void* crawl_thread(void* arg) {
         pthread_mutex_unlock(&g_cjob_lock);
         slog("crawl finished: %d games, %d page(s) saved for retry", total, nleft);
         diag_trigger_async("crawl-incomplete");
+        g_crawl_retrying = 0;
         g_crawling = 0;
         free(pend);
         return NULL;
@@ -3591,6 +3701,8 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
     CURL* c = curl_new();
     if (!c) { snprintf(err, errcap, "curl init failed"); return -1; }
     struct curl_slist* hdr = NULL;
+    struct curl_slist* pin = NULL;
+    int doh_tried = 0;
     membuf_t m;
     memset(&m, 0, sizeof m);
     m.max = 4 * 1024 * 1024;
@@ -3648,10 +3760,21 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
             curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
             curl_easy_setopt(c, CURLOPT_HTTPGET, 1L);
             curl_easy_setopt(c, CURLOPT_URL, cur_url);
+            if (pin) curl_easy_setopt(c, CURLOPT_RESOLVE, pin);
             resolver_ctl_apply(c, &rctl, cancel, 60);
             rc = curl_easy_perform(c);
             page_status = 0;
             curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &page_status);
+            if (rc == CURLE_COULDNT_RESOLVE_HOST && !doh_tried) {
+                doh_tried = 1;
+                int dn = 0;
+                pin = doh_pin_list(cur_url, &dn);
+                if (pin) {
+                    slog("filekeeper page: DNS failed for %.100s, retrying pinned to %d DoH address(es)", cur_url, dn);
+                    hop--;
+                    continue;
+                }
+            }
             if (rc == CURLE_ABORTED_BY_CALLBACK && cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
             if (rc == CURLE_ABORTED_BY_CALLBACK) { snprintf(err, errcap, "filekeeper page timed out"); goto done; }
             if (rc != CURLE_OK) { snprintf(err, errcap, "filekeeper page: %s", curl_easy_strerror(rc)); goto done; }
@@ -3781,6 +3904,7 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
         curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
         curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, fk_header_cb);
         curl_easy_setopt(c, CURLOPT_HEADERDATA, &hc);
+        if (pin) curl_easy_setopt(c, CURLOPT_RESOLVE, pin);
         resolver_ctl_apply(c, &rctl, cancel, 45);
         rc = curl_easy_perform(c);
         last_status = 0;
@@ -3824,6 +3948,10 @@ done:
     free(body);
     free(m.data);
     if (hdr) curl_slist_free_all(hdr);
+    if (pin) {
+        curl_easy_setopt(c, CURLOPT_RESOLVE, NULL);
+        curl_slist_free_all(pin);
+    }
     curl_dispose(c);
     return ret;
 }
@@ -3951,6 +4079,9 @@ typedef struct {
     int first_header_done;
     int restarted;
     int write_errno; /* errno of a failed write() (ENOSPC etc.) */
+    long long range_start;
+    int range_start_known;
+    int range_mismatch;
     char disposition[512];
     char ctype[128];
     long status;
@@ -3985,6 +4116,10 @@ static size_t dl_header(char* data, size_t size, size_t n, void* ud) {
                 long long t = atoll(slash + 1);
                 if (t > 0) { d->total = t; d->job->total = t; }
             }
+            if (!strncasecmp(val, "bytes ", 6)) {
+                long long rs = atoll(val + 6);
+                if (rs >= 0) { d->range_start = rs; d->range_start_known = 1; }
+            }
         } else if (!strcasecmp(line, "Content-Length")) {
             long long cl = atoll(val);
             if (d->status == 200 && cl > 0 && d->total <= 0) { d->total = cl; d->job->total = cl; }
@@ -3997,6 +4132,16 @@ static size_t dl_write(char* data, size_t size, size_t n, void* ud) {
     dl_t* d = (dl_t*)ud;
     size_t len = size * n;
     if (d->job->cancel || d->job->paused) return 0;
+    /* Only 200/206 bodies are file data. Error responses (503 gateway pages,
+       502/403/404 HTML, redirects) must never be appended to the .part: a
+       retry then resumed from that junk offset and produced a full-size file
+       with an HTML prefix - "download reached 100%" then libarchive could
+       not open it (Pokemon Let's Go Eevee on FileKeeper). Discard them. */
+    if (d->status != 200 && d->status != 206) return len;
+    if (d->status == 206 && d->range_start_known && d->range_start != d->base) {
+        d->range_mismatch = 1;
+        return len;
+    }
     if (d->truncate_on_200 && !d->restarted) {
         lseek(d->fd, 0, SEEK_SET);
         if (ftruncate(d->fd, 0) != 0) return 0;
@@ -4162,6 +4307,14 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
         const char* try_url = use_http && http_url[0] ? http_url : url;
         struct stat st;
         long long have = (stat(part, &st) == 0) ? (long long)st.st_size : 0;
+        /* A leftover .part must start like a real container before we resume
+           it; otherwise (e.g. an error page written by an older build) start
+           the download clean from zero. */
+        if (have > 0 && !dl_file_magic_ok(part)) {
+            slog("job %d: discarded invalid partial file (%lld bytes) - starting over", j->id, have);
+            unlink(part);
+            have = 0;
+        }
         if (known_total > 0 && have == known_total) break;
         if (have > 0 && known_total > 0 && have > known_total) { unlink(part); have = 0; }
         int fd = open(part, have > 0 ? O_WRONLY | O_APPEND : O_WRONLY | O_CREAT | O_TRUNC, 0666);
@@ -4229,6 +4382,14 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
         if (d.write_errno == ENOSPC || d.write_errno == EDQUOT) {
             snprintf(err, errcap, "not enough free space on the console - download stopped");
             return -1;
+        }
+        if (d.range_mismatch) {
+            slog("job %d: server answered Range %lld- with a different start (%lld) - restarting the download",
+                 j->id, d.base, d.range_start);
+            unlink(part);
+            attempt++;
+            usleep(600000);
+            continue;
         }
         int bad_content = 0;
         if (rc == CURLE_OK && (status == 200 || status == 206 || status == 416)) {
@@ -4300,18 +4461,20 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
            real addresses and retry the same HTTPS URL pinned to them with
            CURLOPT_RESOLVE - cert verification stays on. */
         if (!use_http && !doh_tried && !strncasecmp(url, "https://", 8) &&
-            (bad_content || plain_http || rc == CURLE_SSL_CONNECT_ERROR)) {
+            (bad_content || plain_http || rc == CURLE_SSL_CONNECT_ERROR || rc == CURLE_COULDNT_RESOLVE_HOST)) {
             doh_tried = 1;
+            const char* why = bad_content ? "gateway page"
+                             : rc == CURLE_COULDNT_RESOLVE_HOST ? "DNS lookup"
+                             : "TLS handshake";
             if (dl_url_host(url, doh_host, sizeof doh_host)) {
                 doh_n = doh_lookup_a(doh_host, doh_ips, 8);
                 if (doh_n > 0) {
                     slog("job %d: %s over HTTPS failed - DoH resolved %d IP(s) for %s, retrying pinned",
-                         j->id, bad_content ? "gateway page" : "TLS handshake", doh_n, doh_host);
+                         j->id, why, doh_n, doh_host);
                     usleep(200000);
                     continue;
                 }
-                slog("job %d: %s over HTTPS failed and DoH returned no addresses for %s", j->id,
-                     bad_content ? "gateway page" : "TLS handshake", doh_host);
+                slog("job %d: %s over HTTPS failed and DoH returned no addresses for %s", j->id, why, doh_host);
             }
         }
         /* "wrong version number" means the peer answered plain HTTP on the
@@ -6135,6 +6298,7 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         cJSON_AddNumberToObject(o, "crawlPage", g_crawl_page);
         cJSON_AddNumberToObject(o, "crawlPages", g_crawl_pages);
         cJSON_AddNumberToObject(o, "crawlTotal", g_crawl_total);
+        cJSON_AddBoolToObject(o, "crawlRetrying", g_crawl_retrying != 0);
         cJSON_AddStringToObject(o, "crawlError", g_crawl_err);
         pthread_mutex_lock(&g_lib_lock);
         int inst = g_ninstalled;

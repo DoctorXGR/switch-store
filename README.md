@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.9.12-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.9.13-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99422-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -46,6 +46,12 @@ pages and files you ask it to, on your own network.
 
 ## Native PS5 app (`native/`)
 
+> **v2.9.13 - "archive error at 100%" fixed, catalogue retry is honest, and Square no longer cancels downloads.**
+> - **Full-size archive with an HTML prefix fixed (Pokemon Let's Go Eevee).** On file hosts that answer a retry with HTTP 503/502/403 *with a body* (FileKeeper's edge does), the old code appended that error page to the `.part` file. The next attempt resumed with `Range: bytes=<html size>-`, downloaded the rest of the real archive and finished with the exact full size - so it showed 100% and then libarchive failed to open the HTML-prefixed file. `dl_write()` now only writes 200/206 bodies (every error/redirect body is discarded), an existing `.part` is discarded if its first bytes are not a real container, and a 206 whose `Content-Range` start does not match the resume offset restarts the download from zero. Retries now resume a clean partial or start over, never append junk.
+> - **"Building the console catalogue" stuck at page 5/5 with a full bar fixed.** When all five source probes failed, `switchd` queued five bootstrap pages; if those failed too it skipped the repair rounds and slept 8-30 s with the counter frozen at 5/5, showing a 100%-full bar. Now failed bootstrap pages are retried like any partial crawl, the counters reset to `0/0` while waiting, and `/api/status` reports `crawlRetrying`. The app shows an indeterminate bar and the actual last error ("romslab HTTP 502 page 1" etc.) plus "retrying automatically", so it never looks frozen at 100%. Catalogue hosts that fail DNS now also get a DNS-over-HTTPS pinned retry (1.1.1.1 / Cloudflare / Google), matching the gateway fix from v2.9.12.
+> - **Downloads cancel moved from Square to Triangle.** Square still opens Downloads from Catalogue / Detail / Library, but on the Downloads screen **Triangle** now cancels the selected job. Double-tapping Square to open Downloads can no longer cancel the download. Cross still pauses/resumes, Circle backs out.
+> - Version 2.9.13 (`contentVersion` `02.009.013`).
+>
 > **v2.9.12 - "Download failed — archive could not be opened" fixed on blocked FileKeeper networks.**
 > - **Root cause from the console reports:** 281 jobs failed with
 >   `archive could not be opened` (the screenshot error for
@@ -514,9 +520,9 @@ pages and files you ask it to, on your own network.
 | L2 / R2 | jump a row | – | – | page the list | – |
 | Cross | open game | start download; resume when paused | pause / resume selected job | delete selected file (asks first) | resume when paused |
 | Circle | – | back, or cancel the active job while it runs | back | back, or keep the file in the delete prompt | cancel job |
-| Square | Downloads window | Downloads window | cancel selected job | Downloads window | Downloads window |
+| Square | Downloads window | Downloads window | – | Downloads window | Downloads window |
 | L1 / R1 (or left / right) | previous / next category | – | – | Games / Updates & DLC | – |
-| Triangle | cycle sort (A→Z · Z→A · NEWEST) | – | – | – | – |
+| Triangle | cycle sort (A→Z · Z→A · NEWEST) | – | cancel selected job | – | – |
 | Options | Library (Eglantine files) | Library | Library | Store (catalogue) | Library |
 | L3 (left stick click) | Search (on-screen keyboard) | – | – | – | – |
 

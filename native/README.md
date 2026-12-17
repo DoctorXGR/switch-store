@@ -17,6 +17,33 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.9.13 changes
+
+- **"archive error at 100%" on full-size downloads fixed (Pokemon Let's Go Eevee).**
+  Error responses are no longer written into the download: `dl_write()` discards
+  every body except HTTP 200/206. When FileKeeper's edge answers a retry with a
+  503 + HTML body, the old code appended that page to `jobN.part`, then the next
+  attempt resumed with `Range: bytes=<html size>-` and downloaded the rest. The
+  final file had the exact full size (bar at 100%) but started with HTML, so
+  libarchive could not open it. A partial `.part` is also discarded before
+  resume if its prefix is not a real container, and a 206 response whose
+  `Content-Range` start differs from the resume offset restarts from zero.
+- **"Building the console catalogue" stuck on page 5/5 fixed.**
+  When all five source probes failed, the five bootstrap pages used to skip the
+  repair rounds and sit at 5/5 while sleeping 8–30 s, so the bar looked full and
+  frozen. Failed bootstrap pages are now retried like partial-crawl pages; the
+  progress counters reset while waiting; `/api/status` exposes `crawlRetrying`;
+  the app shows an indeterminate bar plus the real last error and "retrying
+  automatically". `curl_get_mem`, `vcurl_get`, `probe_wp_totals_url`,
+  `resolve_filekeeper` and `download_to_file` now also fall back to a
+  DNS-over-HTTPS-pinned connection when DNS fails, so a console whose DNS
+  filters the catalogue/gateway hosts can still resolve them to the real edge.
+- **Downloads screen: cancel is now Triangle, not Square.**
+  Square remains the global Downloads shortcut from Catalogue/Detail/Library;
+  on Downloads, Triangle cancels the selected job so a double-tap of Square can
+  no longer cancel an active download. Hints and paused-row text updated.
+- Version bumped to **2.9.13** (`contentVersion` `02.009.013`).
+
 ## v2.9.12 changes
 
 - **"archive could not be opened" fixed on networks that block the FileKeeper gateway.**
