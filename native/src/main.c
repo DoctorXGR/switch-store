@@ -35,7 +35,7 @@
 #include "browser_dialog.h"
 #include "audio.h"
 
-#define APP_VERSION "2.9.15"
+#define APP_VERSION "2.9.16"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is

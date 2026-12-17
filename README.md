@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.9.15-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.9.16-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99422-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-see%20LICENSE-lightgrey?style=flat-square)](LICENSE)
@@ -51,6 +51,14 @@ pages and files you ask it to, on your own network.
 
 ## Native PS5 app (`native/`)
 
+> **v2.9.16 - share.zip downloads fixed (Red Dead Redemption "download gateway sent a web page"), plus report fixes.**
+> - **share.zip links resolve on the console:** `https://share.zip/file/<id>#Name.7z` links (nswitchroms.net / romsns.net "Download ROM") were misread as direct archives because the URL ends in `.7z` after the `#`, so the download saved the share page HTML and stopped with "download gateway sent a web page instead of the game (blocked on this network?)". `switchd` now reads the file metadata from `api.share.zip`, solves the site's Cap challenge (50 SHA-256 proof-of-work hashes + the generated instrumentation arithmetic, in `sharezip.c`) and gets the signed download URL from `POST /public/files/<id>/download`. Because that URL expires after ~5 minutes, an interrupted/resumed share.zip transfer re-resolves the link and resumes the `.part` file. Password-protected or email-verification shares report that plainly. The `#Name.7z` fragment is used as the option filename.
+> - **Game detail on slow links:** the on-demand romslab post fetch timed out at 10 s (`154183 bytes received` in the v2.9.15 `detail-error` report) and showed an error; the budget is 18 s now (verifier 25 s).
+> - **Update prompt after a service restart:** an announced release (`available`) is saved to `/data/switchstore/update/pending.json` and restored at service start, so confirming the prompt no longer fails with "no update ready to install" (v2.9.13 `update-error` report).
+> - **Update check/download DoH fallback:** `update_http_get()` and `update_download()` retry pinned to DoH-resolved addresses when the console DNS cannot resolve GitHub.
+> - **Diagnostics:** a non-archive download body now logs its first 150 printable chars (`body="..."`), so reports show what a block/gateway page actually says.
+> - Version 2.9.16 (`contentVersion` `02.009.016`).
+>
 > **v2.9.15 - stable install id in reports, and time remaining (ETA) for downloads and unpacking.**
 > - **One count per console:** `switchd` writes a random UUID v4 once to `/data/switchstore/install-id` at first start (from `/dev/urandom`, with a time/pid fallback). The diagnostics report header now carries `install-id=<uuid>` and the report notification message starts with `id=<uuid> |`, so reports from the same console across boots, periodic uploads and updates count as one install.
 > - **ETA:** the app now shows how long until a game is done - "4m 10s left", "45s left", "1h 20m left" - on the Downloads screen rows, the detail job panel, the catalogue tile and the top-bar status line. Speed is tracked for unpacking too, and reset when a job changes phase so a download rate never leaks into the unpack estimate.

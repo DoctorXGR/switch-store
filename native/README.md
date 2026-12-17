@@ -17,6 +17,40 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.9.16 changes
+
+- **share.zip link resolution (`sharezip.c` + `resolve_sharezip()`).**
+  `https://share.zip/file/<publicId>#Name.7z` links from nswitchroms.net /
+  romsns.net are no longer classified as "direct" (the `#...7z` fragment used
+  to satisfy the archive-extension check). `host_classify()` returns
+  `sharezip`, `host_console_ok()` accepts it, and the job resolves the share on
+  the console: metadata from `api.share.zip/api/v1/public/files/<id>`, a Cap
+  challenge (`/cap/challenge` -> `/cap/redeem`: base64 + raw-deflate decode of
+  the instrumentation script, a small evaluator for its arithmetic block, the
+  50 x SHA-256 proof-of-work nonces, then the redeem request JSON), and the
+  signed `downloadUrl` from `POST .../download` with `{capToken}`. The cap token
+  is short-lived (~5 min), so a failed share.zip download re-resolves the link
+  (up to 4 times) and resumes the `.part` file. Cached detail JSON from older
+  builds (host=`direct`) is handled by detecting `share.zip` in the option URL.
+- **Option filename from the URL fragment.** `url_basename()` uses
+  `#Red%20Dead%20Redemption.7z` as the filename when present, and the extension
+  sniff in `host_classify()` stops at `#` as well as `?`.
+- **Detail fetch budget.** On-demand romslab post fetch 10 s -> 18 s, verifier
+  18 s -> 25 s (slow consoles timed out mid-transfer at 10 s with ~154 KB of a
+  150 KB+ page already received).
+- **Update announcement survives a service restart.** `update_check_run()`
+  writes the announced release (`available`) to `update/pending.json`
+  (`update_pending_save()`), `switchd_main()` calls
+  `update_restore_pending()` at startup, and the pending file is cleared when
+  the release is staged or found up to date. Confirming the prompt after a
+  service restart used to fail with "no update ready to install".
+- **DoH fallback for the updater.** `update_http_get()` and `update_download()`
+  retry the request pinned to `doh_pin_list()` addresses on
+  `CURLE_COULDNT_RESOLVE_HOST`.
+- **Non-archive body snippet.** `download_to_file()` logs
+  `body="..."` (first ~150 printable chars of the wrong body) when the magic
+  check rejects a response, so reports reveal what a block/gateway page says.
+
 ## v2.9.15 changes
 
 - **Stable install id in diagnostic reports.** `switchd` writes a random UUID v4

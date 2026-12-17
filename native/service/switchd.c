@@ -13,6 +13,7 @@
 #endif
 #include "svc.h"
 #include "vendor/cjson/cJSON.h"
+#include "sharezip.h"
 #include <ctype.h>
 #include "ca.h"
 #include <curl/curl.h>
@@ -36,7 +37,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.15"
+#define SVC_VERSION "2.9.16"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -2613,6 +2614,7 @@ static const char* host_classify(const char* url, char* host, size_t hostcap) {
     char* colon = strchr(host, ':');
     if (colon) *colon = 0;
     if (strstr(low, "datanodes.to")) return "datanodes";
+    if (strstr(low, "share.zip")) return "sharezip";
     if (strstr(low, "filekeeper.net")) return "filekeeper";
     if (strstr(low, "fetchio.cc") || strstr(low, "dlproxy.uk")) return "direct";
     if (strstr(low, "dlarchive.my.id")) return "dlarchive";
@@ -2632,6 +2634,8 @@ static const char* host_classify(const char* url, char* host, size_t hostcap) {
         strstr(low, "romslab.com") || strstr(low, "pinterest") || strstr(low, "whatsapp") || strstr(low, "telegram"))
         return NULL;
     const char* q = strchr(low, '?');
+    const char* hh = strchr(low, '#');
+    if (hh && (!q || hh < q)) q = hh;
     size_t plen = q ? (size_t)(q - low) : strlen(low);
     const char* exts[] = {".rar", ".zip", ".7z", ".nsp", ".xci", ".nsz", ".nup"};
     for (int i = 0; i < 7; i++) {
@@ -2643,8 +2647,17 @@ static const char* host_classify(const char* url, char* host, size_t hostcap) {
 
 static void url_basename(const char* url, char* out, size_t cap) {
     out[0] = 0;
+    /* A fragment that decodes to a filename (share.zip shares put the real
+       name after '#': /file/<id>#Red%20Dead%20Redemption.7z) is the filename. */
+    const char* hash = strchr(url, '#');
+    if (hash && hash[1]) {
+        url_decode(hash + 1, out, cap);
+        if (strchr(out, '.')) return;
+        out[0] = 0;
+    }
     const char* q = strchr(url, '?');
     const char* e = q ? q : url + strlen(url);
+    if (hash && hash < e) e = hash;
     const char* s = e;
     while (s > url && s[-1] != '/') s--;
     size_t n = (size_t)(e - s);
@@ -2664,7 +2677,7 @@ static int host_console_ok(const char* hc) {
        per-IP cooldown of tens of minutes that cannot be resolved on
        the console. */
     return hc && (!strcmp(hc, "filekeeper") || !strcmp(hc, "pixeldrain") || !strcmp(hc, "dlarchive") ||
-                  !strcmp(hc, "direct"));
+                  !strcmp(hc, "sharezip") || !strcmp(hc, "direct"));
 }
 
 static cJSON* parse_post_options(const char* html) {
@@ -3107,10 +3120,13 @@ static char* build_game_detail_ex(int gid, int refresh, int* status_out, vcurl_t
         }
     }
     cJSON* opts = NULL;
-    /* Background verifier gets the longer 18s transfer budget; an on-demand
+    /* Background verifier gets the longer 25s transfer budget; an on-demand
        /api/game request from the app must answer before the app's client
-       timeout, otherwise the detail page sits on "Loading..." for 25s. */
-    int fetch_timeout = vc ? 18 : 10;
+       timeout, otherwise the detail page sits on "Loading..." for 25s.
+       A 150 KB+ romslab post page took >10 s on slow console links (v2.9.15
+       detail-error reports: "154183 bytes received" at the 10 s timeout), so
+       the on-demand budget is 18 s and the verifier's 25 s. */
+    int fetch_timeout = vc ? 25 : 18;
     if (src == SRC_ROMSLAB) {
         char post_url[400];
         snprintf(post_url, sizeof post_url, ROMSLAB "/%s/", meta_slug);
@@ -3998,6 +4014,231 @@ done:
     return ret;
 }
 
+/* ---- Share.zip automatic resolution (console-only, no browser) ----
+ * nswitchroms.net / romsns.net posts link to share.zip file pages:
+ *   https://share.zip/file/<publicId>#Name.7z
+ * The page is a SPA; the real file comes from the API:
+ *   1. GET  api.share.zip/api/v1/public/files/<id>          (metadata)
+ *   2. POST .../cap/challenge -> Cap proof-of-work + instrumentation challenge
+ *   3. POST .../cap/redeem    -> captcha token (solved in sharezip.c)
+ *   4. POST .../public/files/<id>/download {"capToken":..}  -> downloadUrl
+ * The signed download URL expires after ~5 minutes, so the job re-resolves
+ * the link when an interrupted transfer is resumed later. */
+
+static int sz_http_json(const char* method, const char* url, const char* body, char** out, size_t* outlen,
+                        long* out_status, char* err, size_t errcap) {
+    *out = NULL;
+    if (outlen) *outlen = 0;
+    if (out_status) *out_status = 0;
+    CURL* c = curl_new();
+    if (!c) { snprintf(err, errcap, "curl init failed"); return -1; }
+    curl_common(c, 40);
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    struct curl_slist* hdr = NULL;
+    hdr = curl_slist_append(hdr, "Accept: application/json");
+    hdr = curl_slist_append(hdr, "Origin: https://share.zip");
+    hdr = curl_slist_append(hdr, "Referer: https://share.zip/");
+    if (body) {
+        hdr = curl_slist_append(hdr, "Content-Type: application/json");
+        curl_easy_setopt(c, CURLOPT_POST, 1L);
+        curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
+        curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)strlen(body));
+    } else if (!strcmp(method, "GET")) {
+        curl_easy_setopt(c, CURLOPT_HTTPGET, 1L);
+    }
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+    membuf_t m;
+    memset(&m, 0, sizeof m);
+    m.max = 4 * 1024 * 1024;
+    m.cap = 16384;
+    m.data = malloc(m.cap);
+    if (!m.data) {
+        curl_slist_free_all(hdr);
+        curl_dispose(c);
+        snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    m.data[0] = 0;
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
+    char ebuf[CURL_ERROR_SIZE];
+    ebuf[0] = 0;
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, ebuf);
+    struct curl_slist* pin = NULL;
+    CURLcode rc = CURLE_OK;
+    long st = 0;
+    for (int iter = 0; iter < 2; iter++) {
+        m.len = 0;
+        m.data[0] = 0;
+        ebuf[0] = 0;
+        rc = curl_easy_perform(c);
+        st = 0;
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
+        if (rc == CURLE_COULDNT_RESOLVE_HOST && !pin) {
+            int dn = 0;
+            pin = doh_pin_list(url, &dn);
+            if (pin) {
+                curl_easy_setopt(c, CURLOPT_RESOLVE, pin);
+                continue;
+            }
+        }
+        break;
+    }
+    if (pin) {
+        curl_easy_setopt(c, CURLOPT_RESOLVE, NULL);
+        curl_slist_free_all(pin);
+    }
+    curl_slist_free_all(hdr);
+    curl_dispose(c);
+    if (out_status) *out_status = st;
+    if (rc != CURLE_OK) {
+        snprintf(err, errcap, "share.zip API: %s%s%s", curl_easy_strerror(rc), ebuf[0] ? " - " : "", ebuf);
+        free(m.data);
+        return -1;
+    }
+    *out = m.data;
+    if (outlen) *outlen = m.len;
+    return 0;
+}
+
+static int resolve_sharezip(const char* share_url, volatile int* cancel, char* out_url, size_t outcap,
+                            char* out_name, size_t namecap, long long* out_size, char* err, size_t errcap) {
+    out_url[0] = 0;
+    if (out_name && namecap) out_name[0] = 0;
+    if (out_size) *out_size = 0;
+    char pid[128];
+    if (sharezip_public_id(share_url, pid, sizeof pid) != 0) {
+        snprintf(err, errcap, "bad share.zip link");
+        return -1;
+    }
+    char url[512];
+    char* body = NULL;
+    size_t blen = 0;
+    long st = 0;
+    int ret = -1;
+    char* tok = NULL;
+    char* redeem_body = NULL;
+
+    if (cancel && *cancel) { snprintf(err, errcap, "cancelled"); return -1; }
+
+    /* 1) metadata */
+    snprintf(url, sizeof url, "https://api.share.zip/api/v1/public/files/%s", pid);
+    if (sz_http_json("GET", url, NULL, &body, &blen, &st, err, errcap) != 0) goto done;
+    if (st == 404) { snprintf(err, errcap, "share.zip says the file no longer exists (HTTP 404)"); goto done; }
+    if (st == 410) { snprintf(err, errcap, "share.zip link expired or was removed (HTTP 410)"); goto done; }
+    if (st != 200 || !body) { snprintf(err, errcap, "share.zip metadata failed (HTTP %ld)", st); goto done; }
+    {
+        cJSON* mj = cJSON_ParseWithLength(body, blen);
+        if (!mj) { snprintf(err, errcap, "share.zip metadata was not JSON"); goto done; }
+        const char* kind = js(mj, "kind");
+        cJSON* prot = cJSON_GetObjectItemCaseSensitive(mj, "protected");
+        if (prot && cJSON_IsTrue(prot)) {
+            cJSON_Delete(mj);
+            snprintf(err, errcap, "share.zip link is password protected - cannot be downloaded automatically on the console");
+            goto done;
+        }
+        if (kind && *kind && strcmp(kind, "PUBLIC") != 0) {
+            cJSON_Delete(mj);
+            snprintf(err, errcap, "share.zip link needs email verification - cannot be downloaded automatically on the console");
+            goto done;
+        }
+        if (out_name && namecap) {
+            const char* nm = js(mj, "name");
+            const char* ext = js(mj, "extension");
+            char full[300];
+            if (nm && *nm) {
+                if (ext && *ext) snprintf(full, sizeof full, "%s.%s", nm, ext);
+                else snprintf(full, sizeof full, "%s", nm);
+                safe_filename(full, out_name, namecap);
+                if (!strchr(out_name, '.')) out_name[0] = 0;
+            }
+        }
+        cJSON* szj = cJSON_GetObjectItemCaseSensitive(mj, "sizeBytes");
+        if (out_size && szj && cJSON_IsNumber(szj) && szj->valuedouble > 0) *out_size = (long long)szj->valuedouble;
+        cJSON_Delete(mj);
+    }
+    free(body); body = NULL;
+
+    if (cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
+
+    /* 2) Cap challenge */
+    snprintf(url, sizeof url, "https://api.share.zip/api/v1/cap/challenge");
+    if (sz_http_json("POST", url, "{}", &body, &blen, &st, err, errcap) != 0) goto done;
+    if ((st != 200 && st != 201) || !body) {
+        snprintf(err, errcap, "share.zip captcha challenge failed (HTTP %ld)", st);
+        goto done;
+    }
+    {
+        long long now_epoch = (long long)time(NULL) * 1000;
+        char cerr[200] = "";
+        if (sharezip_cap_build_redeem(body, now_epoch, &redeem_body, cerr, sizeof cerr) != 0) {
+            snprintf(err, errcap, "share.zip captcha: %s", cerr[0] ? cerr : "could not solve the challenge");
+            goto done;
+        }
+    }
+    free(body); body = NULL;
+    if (cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
+
+    /* 3) redeem */
+    snprintf(url, sizeof url, "https://api.share.zip/api/v1/cap/redeem");
+    if (sz_http_json("POST", url, redeem_body, &body, &blen, &st, err, errcap) != 0) goto done;
+    if ((st != 200 && st != 201) || !body) {
+        snprintf(err, errcap, "share.zip captcha redeem failed (HTTP %ld)", st);
+        goto done;
+    }
+    {
+        cJSON* rj = cJSON_ParseWithLength(body, blen);
+        if (!rj) { snprintf(err, errcap, "share.zip redeem answer was not JSON"); goto done; }
+        cJSON* okj = cJSON_GetObjectItemCaseSensitive(rj, "success");
+        const char* tk = js(rj, "token");
+        if (!okj || !cJSON_IsTrue(okj) || !tk || !*tk) {
+            const char* why = js(rj, "reason");
+            snprintf(err, errcap, "share.zip captcha rejected%s%s%s", why && *why ? " (" : "", why && *why ? why : "",
+                     why && *why ? ")" : "");
+            cJSON_Delete(rj);
+            goto done;
+        }
+        tok = strdup(tk);
+        cJSON_Delete(rj);
+    }
+    free(body); body = NULL;
+    if (!tok) { snprintf(err, errcap, "out of memory"); goto done; }
+
+    /* 4) hand out the signed download URL */
+    snprintf(url, sizeof url, "https://api.share.zip/api/v1/public/files/%s/download", pid);
+    {
+        cJSON* b = cJSON_CreateObject();
+        cJSON_AddStringToObject(b, "capToken", tok);
+        char* bstr = cJSON_PrintUnformatted(b);
+        cJSON_Delete(b);
+        if (!bstr) { snprintf(err, errcap, "out of memory"); goto done; }
+        int r = sz_http_json("POST", url, bstr, &body, &blen, &st, err, errcap);
+        free(bstr);
+        if (r != 0) goto done;
+    }
+    if (st == 403 || st == 410) { snprintf(err, errcap, "share.zip refused the download (HTTP %ld)", st); goto done; }
+    if ((st != 200 && st != 201) || !body) {
+        snprintf(err, errcap, "share.zip download request failed (HTTP %ld)", st);
+        goto done;
+    }
+    {
+        cJSON* dj = cJSON_ParseWithLength(body, blen);
+        if (!dj) { snprintf(err, errcap, "share.zip download answer was not JSON"); goto done; }
+        const char* du = js(dj, "downloadUrl");
+        if (!du || !*du) { snprintf(err, errcap, "share.zip gave no download URL"); cJSON_Delete(dj); goto done; }
+        if (strlen(du) >= outcap) { snprintf(err, errcap, "share.zip download URL too long"); cJSON_Delete(dj); goto done; }
+        snprintf(out_url, outcap, "%s", du);
+        cJSON_Delete(dj);
+    }
+    ret = 0;
+
+done:
+    free(body);
+    free(tok);
+    free(redeem_body);
+    return ret;
+}
+
 /* ---- Pixeldrain: public API serves the file directly over HTTP ---- */
 static int resolve_pixeldrain(const char* share_url, volatile int* cancel, char* out_url, size_t outcap,
                               char* err, size_t errcap) {
@@ -4327,6 +4568,29 @@ static int doh_lookup_a(const char* host, char ips[][48], int max_ips) {
     return found;
 }
 
+/* First bytes of a wrong (non-archive) body, flattened to one printable line,
+   so diagnostic reports show what the gateway/block page actually said. */
+static void dl_body_snippet(const char* path, char* out, size_t cap) {
+    out[0] = 0;
+    if (cap < 8) return;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    char b[200];
+    ssize_t n = read(fd, b, sizeof b - 1);
+    close(fd);
+    if (n <= 0) return;
+    size_t o = 0;
+    for (ssize_t i = 0; i < n && o + 1 < cap && o < 150; i++) {
+        unsigned char c = (unsigned char)b[i];
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+        if (c < 0x20 || c == 0x7f) c = '?';
+        if (c == '"') c = '\'';
+        out[o++] = (char)c;
+    }
+    while (o > 0 && out[o - 1] == ' ') o--;
+    out[o] = 0;
+}
+
 /* Downloads url into DL_DIR/<filename>; on success fills saved_name and returns 0. */
 static int download_to_file(job_t* j, const char* url, const char* fallback_name, long long known_total,
                             char* out_name, size_t out_cap, char* err, size_t errcap) {
@@ -4448,8 +4712,10 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
             if (d.total > 0) j->total = d.total;
             j->got = size ? size : j->got;
             if (!dl_file_magic_ok(part)) {
-                slog("job %d: server sent a non-archive response (type=%s size=%lld url=%.120s) - not unpacking it",
-                     j->id, d.ctype[0] ? d.ctype : "?", size, try_url);
+                char snip[160];
+                dl_body_snippet(part, snip, sizeof snip);
+                slog("job %d: server sent a non-archive response (type=%s size=%lld url=%.120s) body=\"%s\" - not unpacking it",
+                     j->id, d.ctype[0] ? d.ctype : "?", size, try_url, snip);
                 unlink(part);
                 snprintf(err, errcap, "download gateway sent a web page instead of the game (blocked on this network?)");
                 bad_content = 1;
@@ -4772,14 +5038,45 @@ static void* job_thread_main(void* arg) {
     slog("job %d start: wp=%d kind=%s host=%s url=%.120s", job_id, j->wp_id, j->kind, j->host, j->option_url);
     if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
 
-    int direct = !strcmp(j->host, "direct") || ends_ci(j->option_url, ".rar") || ends_ci(j->option_url, ".zip") ||
+    /* share.zip links are checked first: a cached detail JSON from older builds
+       may still carry host="direct" for them (the "#Name.7z" fragment used to
+       look like an archive extension). */
+    int is_sz = !strcmp(j->host, "sharezip") || contains_ci(j->option_url, "share.zip");
+    int direct = !is_sz && (!strcmp(j->host, "direct") || ends_ci(j->option_url, ".rar") || ends_ci(j->option_url, ".zip") ||
                  ends_ci(j->option_url, ".7z") || ends_ci(j->option_url, ".nsp") || ends_ci(j->option_url, ".xci") ||
-                 ends_ci(j->option_url, ".nsz") || ends_ci(j->option_url, ".nup");
+                 ends_ci(j->option_url, ".nsz") || ends_ci(j->option_url, ".nup"));
     int is_fk = !strcmp(j->host, "filekeeper") || contains_ci(j->option_url, "filekeeper.net");
     int is_px = !strcmp(j->host, "pixeldrain") || contains_ci(j->option_url, "pixeldrain.com");
     int is_dla = !strcmp(j->host, "dlarchive") || contains_ci(j->option_url, "dlarchive.my.id");
 
-    if (is_fk) {
+    if (is_sz) {
+        pthread_mutex_lock(&g_jobs_lock);
+        j->state = JS_BROWSER; /* "Resolving link..." in the UI, no dialog opened */
+        j->browser_url[0] = 0;
+        snprintf(j->message, sizeof j->message, "Resolving the share.zip link automatically...");
+        j->dialog_opened = 0;
+        pthread_mutex_unlock(&g_jobs_lock);
+        char direct_url[2048] = {0};
+        char rerr[300] = {0};
+        char rname[260] = {0};
+        long long rsize = 0;
+        int rr = resolve_sharezip(j->option_url, &j->cancel, direct_url, sizeof direct_url, rname, sizeof rname,
+                                  &rsize, rerr, sizeof rerr);
+        if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
+        if (rr != 0 || !direct_url[0]) {
+            job_fail(j, rerr[0] ? rerr : "could not resolve the share.zip link");
+            return NULL;
+        }
+        slog("job %d: share.zip link resolved: %.140s", job_id, direct_url);
+        pthread_mutex_lock(&g_jobs_lock);
+        snprintf(j->direct_url, sizeof j->direct_url, "%s", direct_url);
+        if (rname[0]) snprintf(j->expected_filename, sizeof j->expected_filename, "%s", rname);
+        j->total = rsize > 0 ? rsize : 0;
+        j->got = 0;
+        job_enter_downloading_locked(j);
+        j->dialog_opened = 0;
+        pthread_mutex_unlock(&g_jobs_lock);
+    } else if (is_fk) {
         pthread_mutex_lock(&g_jobs_lock);
         j->state = JS_BROWSER; /* "Resolving link..." in the UI, no dialog opened */
         j->browser_url[0] = 0;
@@ -4871,6 +5168,27 @@ static void* job_thread_main(void* arg) {
             snprintf(j->direct_url, sizeof j->direct_url, "%s", fresh);
             pthread_mutex_unlock(&g_jobs_lock);
             slog("job %d: re-resolved filekeeper link, retrying (was: %s)", job_id, err);
+            err[0] = 0;
+            rc = download_to_file(j, j->direct_url, j->expected_filename, j->total, saved, sizeof saved, err, sizeof err);
+        }
+    }
+    if (rc != 0 && !j->cancel && is_sz) {
+        /* The signed share.zip download URL expires after ~5 minutes: ask for a
+           fresh one (new Cap challenge) and resume where the .part left off. */
+        for (int retry = 0; retry < 4 && rc != 0 && !j->cancel; retry++) {
+            char fresh[2048] = {0}, frerr[300] = {0}, fname[260] = {0};
+            long long fsize = 0;
+            if (resolve_sharezip(j->option_url, &j->cancel, fresh, sizeof fresh, fname, sizeof fname, &fsize, frerr,
+                                 sizeof frerr) != 0 || !fresh[0]) {
+                slog("job %d: share.zip re-resolve failed: %s", job_id, frerr[0] ? frerr : "?");
+                break;
+            }
+            pthread_mutex_lock(&g_jobs_lock);
+            snprintf(j->direct_url, sizeof j->direct_url, "%s", fresh);
+            if (fname[0]) snprintf(j->expected_filename, sizeof j->expected_filename, "%s", fname);
+            if (j->total <= 0 && fsize > 0) j->total = fsize;
+            pthread_mutex_unlock(&g_jobs_lock);
+            slog("job %d: re-resolved share.zip link, retrying (was: %s)", job_id, err);
             err[0] = 0;
             rc = download_to_file(j, j->direct_url, j->expected_filename, j->total, saved, sizeof saved, err, sizeof err);
         }
@@ -5177,6 +5495,76 @@ static void update_cleanup_stage(void) {
     unlink(UPDATE_DIR "/applied");
 }
 
+/* An announced release (state "available") is remembered on disk across
+   service restarts: the app can already be showing the update prompt when the
+   service restarts, and confirming afterwards used to fail with "no update
+   ready to install" because the in-memory announcement was gone (v2.9.13
+   update-error report). Returns 1 when an announcement was restored. */
+#define UPDATE_PENDING_FILE UPDATE_DIR "/pending.json"
+
+static void update_pending_save(void) {
+    cJSON* o = cJSON_CreateObject();
+    if (!o) return;
+    pthread_mutex_lock(&g_upd_lock);
+    cJSON_AddStringToObject(o, "version", g_upd_version);
+    cJSON_AddStringToObject(o, "url", g_upd_asset_url);
+    cJSON_AddStringToObject(o, "name", g_upd_asset_name);
+    cJSON_AddNumberToObject(o, "size", g_upd_asset_size);
+    cJSON_AddStringToObject(o, "notes", g_upd_notes);
+    pthread_mutex_unlock(&g_upd_lock);
+    char* s = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    if (!s) return;
+    mkdir_p(UPDATE_DIR);
+    FILE* f = fopen(UPDATE_PENDING_FILE, "w");
+    if (f) {
+        fputs(s, f);
+        fflush(f);
+        fsync(fileno(f));
+        fclose(f);
+    }
+    free(s);
+}
+
+static void update_pending_clear(void) { unlink(UPDATE_PENDING_FILE); }
+
+static int update_restore_pending(void) {
+    size_t cap = UPDATE_NOTES_MAX + 4096;
+    char* buf = (char*)malloc(cap);
+    if (!buf) return 0;
+    FILE* f = fopen(UPDATE_PENDING_FILE, "r");
+    if (!f) { free(buf); return 0; }
+    size_t n = fread(buf, 1, cap - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    cJSON* o = cJSON_ParseWithLength(buf, n);
+    free(buf);
+    if (!o) { unlink(UPDATE_PENDING_FILE); return 0; }
+    const char* ver = js(o, "version");
+    const char* url = js(o, "url");
+    const char* name = js(o, "name");
+    const char* notes = js(o, "notes");
+    cJSON* sz = cJSON_GetObjectItemCaseSensitive(o, "size");
+    double size = (sz && cJSON_IsNumber(sz)) ? sz->valuedouble : 0;
+    int ok = 0;
+    if (ver && *ver && url && *url && update_ver_cmp(ver, SVC_VERSION) > 0) {
+        pthread_mutex_lock(&g_upd_lock);
+        snprintf(g_upd_asset_url, sizeof g_upd_asset_url, "%s", url);
+        snprintf(g_upd_asset_name, sizeof g_upd_asset_name, "%s", name ? name : "");
+        g_upd_asset_size = size;
+        snprintf(g_upd_notes, sizeof g_upd_notes, "%s", notes ? notes : "");
+        g_upd_got = 0;
+        g_upd_total = size;
+        pthread_mutex_unlock(&g_upd_lock);
+        update_set_state("available", ver, "Update available");
+        ok = 1;
+    } else {
+        unlink(UPDATE_PENDING_FILE);
+    }
+    cJSON_Delete(o);
+    return ok;
+}
+
 static size_t update_write_cb(char* d, size_t a, size_t b, void* u) {
     return fwrite(d, a, b, (FILE*)u);
 }
@@ -5256,6 +5644,21 @@ static int update_http_get(const char* url, const char* accept, const char* ua, 
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
     CURLcode rc = curl_easy_perform(c);
+    if (rc == CURLE_COULDNT_RESOLVE_HOST) {
+        /* Console DNS cannot resolve GitHub: retry pinned to the DoH-resolved
+           addresses (the same fallback the catalogue fetches already use). */
+        int dn = 0;
+        struct curl_slist* pin = doh_pin_list(url, &dn);
+        if (pin) {
+            m.len = 0;
+            m.data[0] = 0;
+            ebuf[0] = 0;
+            curl_easy_setopt(c, CURLOPT_RESOLVE, pin);
+            rc = curl_easy_perform(c);
+            curl_easy_setopt(c, CURLOPT_RESOLVE, NULL);
+            curl_slist_free_all(pin);
+        }
+    }
     long st = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
     char* eff = NULL;
@@ -5314,6 +5717,22 @@ static int update_download(const char* url, const char* path, long* out_status, 
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, update_progress_cb);
     curl_easy_setopt(c, CURLOPT_XFERINFODATA, &wd);
     CURLcode rc = curl_easy_perform(c);
+    if (rc == CURLE_COULDNT_RESOLVE_HOST) {
+        /* DNS blocked for github.com/release hosts: retry pinned to DoH IPs. */
+        int dn = 0;
+        struct curl_slist* pin = doh_pin_list(url, &dn);
+        if (pin) {
+            fseek(f, 0, SEEK_SET);
+            if (ftruncate(fileno(f), 0) != 0) { /* best effort */ }
+            cebuf[0] = 0;
+            wd.last_ms = now_ms();
+            wd.last_now = -1;
+            curl_easy_setopt(c, CURLOPT_RESOLVE, pin);
+            rc = curl_easy_perform(c);
+            curl_easy_setopt(c, CURLOPT_RESOLVE, NULL);
+            curl_slist_free_all(pin);
+        }
+    }
     long st = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
     curl_dispose(c);
@@ -5522,6 +5941,7 @@ static int update_check_run(void) {
         if (update_ver_cmp(ready_tag, SVC_VERSION) <= 0) {
             slog("update: staged %s is current (%s) - cleaning up", ready_tag, SVC_VERSION);
             update_cleanup_stage();
+            update_pending_clear();
             ready_tag[0] = 0;
         } else if (applied_tag[0] && !strcmp(applied_tag, ready_tag)) {
             /* The new files were already copied to /data/homebrew but this is
@@ -5747,6 +6167,7 @@ static int update_check_run(void) {
             g_upd_got = g_upd_total = 0;
             pthread_mutex_unlock(&g_upd_lock);
             update_set_state("uptodate", SVC_VERSION, "Up to date");
+            update_pending_clear();
             __sync_lock_release(&g_upd_running);
             return 0;
         }
@@ -5774,6 +6195,7 @@ static int update_check_run(void) {
         g_upd_got = g_upd_total = 0;
         pthread_mutex_unlock(&g_upd_lock);
         update_set_state("uptodate", SVC_VERSION, "Up to date");
+        update_pending_clear();
         __sync_lock_release(&g_upd_running);
         return 0;
     }
@@ -5799,6 +6221,7 @@ static int update_check_run(void) {
     g_upd_total = asset_size;
     pthread_mutex_unlock(&g_upd_lock);
     update_set_state("available", tag, "Update available");
+    update_pending_save();
     __sync_lock_release(&g_upd_running);
     return 0;
 }
@@ -5914,6 +6337,7 @@ static void update_install_body(void) {
     }
     slog("update: %s staged (%s) - waiting for app to install", tag, name);
     update_set_state("ready", tag, "Update ready to install");
+    update_pending_clear();
 }
 
 static void* update_install_thread(void* arg) {
@@ -7072,6 +7496,9 @@ int switchd_main(void) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     load_catalog();
     load_library();
+    /* Bring back the release announced before a service restart so a prompt
+       the app is still showing can be confirmed right away. */
+    if (update_restore_pending()) slog("update: restored staged release %s from disk", g_upd_version);
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) { slog("socket failed: %d", errno); return 1; }
