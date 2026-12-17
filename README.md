@@ -8,9 +8,14 @@
   [![Version](https://img.shields.io/badge/version-2.9.13-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99422-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
-  [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
+  [![License](https://img.shields.io/badge/license-see%20LICENSE-lightgrey?style=flat-square)](LICENSE)
   [![Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?style=flat-square&logo=kofi&logoColor=white)](https://ko-fi.com/action_man)
 </div>
+
+> [!IMPORTANT]
+> **Official builds only.** Switch Store is published only from the
+> [DoctorXGR/switch-store releases page](https://github.com/DoctorXGR/switch-store/releases/latest).
+> Builds from forks or mirrors are stale and unsupported.
 
 ![Switch Store web storefront](docs/screenshot-web.png)
 
@@ -770,12 +775,15 @@ pause/resume/cancel path is verified there (see above).
   `native/tools/ps5app/LICENSE-ps5-homebrew-ui.txt`.
 - **cJSON** (MIT), **SQLite** (public domain), **Inter** fonts (SIL OFL 1.1,
   `native/assets/fonts/Inter-LICENSE.txt`), Mozilla CA bundle (MPL 2.0).
-- Everything else in this repo is released under **GPL-3.0-or-later** — see
-  [`LICENSE`](LICENSE).
+- **License:** the native PS5 app tree (`native/`) is **GPL-3.0-or-later**
+  because it links the GPL-3.0-or-later components above — see
+  [`LICENSES/GPL-3.0-or-later.txt`](LICENSES/GPL-3.0-or-later.txt).
+  Everything else in this repo (the PC storefront and tooling) is proprietary —
+  all rights reserved. See [`LICENSE`](LICENSE) for the exact split.
 
 ## Support
 
-Switch Store is free and open source. If it's useful to you and you'd like to say
+Switch Store is free to use. If it's useful to you and you'd like to say
 thanks: **[ko-fi.com/action_man](https://ko-fi.com/action_man)** ☕
 
 Not affiliated with Nintendo, romslab.com, or the EglantinePS5 authors. Built for
