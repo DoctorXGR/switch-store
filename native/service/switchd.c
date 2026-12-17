@@ -36,7 +36,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.8"
+#define SVC_VERSION "2.9.9"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -1370,7 +1370,7 @@ static int crawl_page(int page, int* added_out, int* items_out, int quick) {
         body = NULL;
         len = 0;
         st = 0;
-        if (curl_get_mem(url, &body, &len, &st, 25, 32 * 1024 * 1024) != 0 || !body) {
+        if (curl_get_mem(url, &body, &len, &st, 45, 32 * 1024 * 1024) != 0 || !body) {
             if (attempt < 1) { usleep(500000u * (unsigned)(attempt + 1)); continue; }
             break;
         }
@@ -1473,7 +1473,7 @@ static int crawl_dlarchive_page(int page, int* added_out, int* items_out) {
         body = NULL;
         len = 0;
         st = 0;
-        if (curl_get_mem(url, &body, &len, &st, 25, 32 * 1024 * 1024) != 0 || !body) {
+        if (curl_get_mem(url, &body, &len, &st, 45, 32 * 1024 * 1024) != 0 || !body) {
             if (attempt < 1) { usleep(500000u * (unsigned)(attempt + 1)); continue; }
             break;
         }
@@ -1541,7 +1541,7 @@ static int crawl_wp_games_page(const char* base, int src, int page, const catmap
         body = NULL;
         len = 0;
         st = 0;
-        if (curl_get_mem(url, &body, &len, &st, 25, 32 * 1024 * 1024) != 0 || !body) {
+        if (curl_get_mem(url, &body, &len, &st, 45, 32 * 1024 * 1024) != 0 || !body) {
             if (attempt < 1) { usleep(500000u * (unsigned)(attempt + 1)); continue; }
             break;
         }
@@ -1912,6 +1912,35 @@ static void* crawl_thread(void* arg) {
         g_crawl_total = rs_total + dl_total + web_total[0] + web_total[1] + web_total[2];
         g_crawl_pages = 1;
 
+        /* Quick refresh only pulls the newest 2 pages of each source. If the
+           catalogue is missing most or all of a source's games (a source that
+           failed during the first full crawl - e.g. dlarchive timing out while
+           its probe still answered), a quick refresh would never backfill
+           them. Detect that and re-crawl every page of that source (a healthy
+           romslab catalogue holds ~95% of its probed post count because old
+           DataNodes-only posts are skipped; the other sources are 1:1). */
+        int known[5] = {0, 0, 0, 0, 0};
+        {
+            pthread_mutex_lock(&g_cat_lock);
+            for (int i = 0; i < g_ngames; i++) {
+                int src = gid_src(g_games[i].wp_id);
+                if (src >= 0 && src < 5) known[src]++;
+            }
+            pthread_mutex_unlock(&g_cat_lock);
+        }
+        int src_total[5] = {rs_total, dl_total, web_total[0], web_total[1], web_total[2]};
+        int backfill[5] = {0, 0, 0, 0, 0};
+        static const char* const bk_label[5] = {"romslab", "dlarchive", "nswitchroms.net", "romsns.net",
+                                                "romsswitch.com"};
+        for (int k = 0; k < 5; k++) {
+            if (!quick || src_total[k] <= 0) continue;
+            if (known[k] * 10 < src_total[k] * 9) {
+                backfill[k] = 1;
+                slog("crawl: %s catalogue has only %d of ~%d games - refetching all pages", bk_label[k], known[k],
+                     src_total[k]);
+            }
+        }
+
         /* romslab (kind 0) */
         int rs_pages = rs_total > 0 ? (rs_total + 99) / 100 : 0;
         if (rs_pages <= 0) {
@@ -1919,7 +1948,7 @@ static void* crawl_thread(void* arg) {
             rs_pages = 1; /* bootstrap page; grows automatically while pages come back full */
         }
         g_src_kind_pages[0] = rs_pages;
-        int rs_n = quick ? (rs_pages < 2 ? rs_pages : 2) : rs_pages;
+        int rs_n = (quick && !backfill[0]) ? (rs_pages < 2 ? rs_pages : 2) : rs_pages;
         for (int page = 1; page <= rs_n; page++) crawl_queue_add(0, page);
 
         /* Start the workers right away so the romslab pages are already being
@@ -1936,7 +1965,7 @@ static void* crawl_thread(void* arg) {
             dl_pages = 1;
         }
         g_src_kind_pages[1] = dl_pages;
-        int dl_n = quick ? (dl_pages < 2 ? dl_pages : 2) : dl_pages;
+        int dl_n = (quick && !backfill[1]) ? (dl_pages < 2 ? dl_pages : 2) : dl_pages;
         if (dl_n > 0) load_romsns_slugcats(); /* genre join map for dlarchive posts */
         for (int page = 1; page <= dl_n; page++) crawl_queue_add(1, page);
 
@@ -1948,7 +1977,7 @@ static void* crawl_thread(void* arg) {
                 pgs = 1;
             }
             g_src_kind_pages[2 + s] = pgs;
-            int wn = quick ? 1 : pgs;
+            int wn = (quick && !backfill[2 + s]) ? 1 : pgs;
             if (wn > 0) catmap_load(web_base[s], &g_web_cm[s]);
             for (int page = 1; page <= wn; page++) crawl_queue_add(2 + s, page);
         }
@@ -5815,6 +5844,15 @@ static void handle_api(int fd, const char* method, const char* path, const char*
                game-first ordering existed) */
             cJSON* popts = cJSON_GetObjectItemCaseSensitive(parsed, "options");
             if (popts && cJSON_IsArray(popts)) {
+                /* Drop options served from an old cached page that were parsed
+                   before the console host filter existed (e.g. DataNodes-only
+                   updates) - those can never be downloaded on the console and
+                   only fail after the user taps them. */
+                for (int i = cJSON_GetArraySize(popts) - 1; i >= 0; i--) {
+                    cJSON* oit = cJSON_GetArrayItem(popts, i);
+                    const char* oh = oit ? js(oit, "host") : NULL;
+                    if (!oh || !host_console_ok(oh)) cJSON_DeleteItemFromArray(popts, i);
+                }
                 cJSON* dup = cJSON_Duplicate(popts, 1);
                 if (dup) {
                     cJSON* ordered = order_options_game_first(dup);

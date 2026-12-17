@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.9.8-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.9.9-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99422-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -46,6 +46,22 @@ pages and files you ask it to, on your own network.
 
 ## Native PS5 app (`native/`)
 
+> **v2.9.9 - missing-source backfill and slow-source tolerance.**
+> Built from the diagnostic reports of user consoles running 2.9.8:
+> - **A source that failed on the first crawl no longer stays missing forever.**
+>   Consoles whose first crawl missed a whole source (dlarchive.my.id timing
+>   out) were stuck short ~2,100 games all day: a refresh only pulls the
+>   newest 2 pages per source, so the old pages never came back. On a refresh
+>   `switchd` now compares each source's catalogue count with the probe total
+>   and, when under 90% is present, queues ALL pages of that source to backfill
+>   the missing games in one pass. Healthy catalogues are unaffected.
+> - **Slow listing pages get 45 s instead of 25 s** - dlarchive listing pages
+>   were timing out at 25 s on slower connections.
+> - **Stale cached detail pages no longer list links the console can't
+>   download**: unsupported-host options (e.g. DataNodes updates/DLC) are
+>   filtered out of `/api/game/<id>` responses even when served from an old
+>   cache.
+>
 > **v2.9.8 - crawl, verifier and auto-update reliability fixes for every console.**
 > Built from the diagnostic reports of user consoles running 2.9.7:
 > - **Crawl no longer self-destructs.** A crawl that finished with even one

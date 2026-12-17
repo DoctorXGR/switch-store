@@ -17,6 +17,27 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.9.9 changes
+
+- **Missing-source backfill on refresh.** `crawl_thread` counts the catalogue's
+  games per source (from the global id band) after `probe_all_totals()`. In a
+  quick refresh, if a source has fewer than 90% of its probe total present
+  (`known[k] * 10 < src_total[k] * 9`), that source is treated like a full
+  crawl: all of its pages are queued instead of the newest 2/1. A healthy
+  romslab catalogue holds ~95% of its probed post count (old DataNodes-only
+  posts are skipped), the other sources are 1:1. This heals consoles whose
+  first crawl dropped a whole source (e.g. `dlarchive HTTP 0` leaving 10,081
+  games instead of 12,189) and sources whose dynamic page-by-page discovery
+  stopped early. Logged as
+  `crawl: <src> catalogue has only N of ~M games - refetching all pages`.
+- **Listing page timeout 25 s -> 45 s** in `crawl_page`,
+  `crawl_dlarchive_page` and `crawl_wp_games_page` (dlarchive pages hit the
+  25 s timeout on slower connections).
+- **Old cached detail pages are sanitised in `/api/game/<id>`.** Options whose
+  `host` fails `host_console_ok()` (e.g. a DataNodes update/DLC left in a
+  pre-filter cache) are removed before the response is sent.
+- Version bumped to **2.9.9** (`contentVersion` `02.009.009`).
+
 ## v2.9.8 changes
 
 - **Crawl marker / retry redesign (the "pages stuck / empty / partial store" loop).**
