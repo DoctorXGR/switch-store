@@ -36,7 +36,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.11"
+#define SVC_VERSION "2.9.12"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -3952,6 +3952,7 @@ typedef struct {
     int restarted;
     int write_errno; /* errno of a failed write() (ENOSPC etc.) */
     char disposition[512];
+    char ctype[128];
     long status;
 } dl_t;
 
@@ -3977,6 +3978,7 @@ static size_t dl_header(char* data, size_t size, size_t n, void* ud) {
         char* end = val + strlen(val);
         while (end > val && (end[-1] == '\r' || end[-1] == '\n' || end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
         if (!strcasecmp(line, "Content-Disposition")) snprintf(d->disposition, sizeof d->disposition, "%s", val);
+        else if (!strcasecmp(line, "Content-Type")) snprintf(d->ctype, sizeof d->ctype, "%s", val);
         else if (!strcasecmp(line, "Content-Range")) {
             const char* slash = strrchr(val, '/');
             if (slash && slash[1] && slash[1] != '*') {
@@ -4024,6 +4026,120 @@ static int dl_progress_cb(void* ud, curl_off_t dt, curl_off_t dn, curl_off_t ut,
     return (d->job->cancel || d->job->paused) ? 1 : 0;
 }
 
+/* Sniff a finished download before it is treated as an archive. Block/portal
+   pages, CDN error pages and ISP hijacks arrive as HTTP 200 text/HTML, and
+   handing one to libarchive only produced the useless "archive could not be
+   opened" error. Known container magics always pass; anything that starts like
+   HTML/JSON/plain text is rejected; other binary data is left to libarchive. */
+static int dl_file_magic_ok(const char* path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    unsigned char b[512];
+    ssize_t n = read(fd, b, sizeof b);
+    close(fd);
+    if (n <= 0) return 0;
+    if (n >= 4 && (!memcmp(b, "Rar!", 4) || !memcmp(b, "PFS0", 4))) return 1;
+    if (n >= 4 && b[0] == 'P' && b[1] == 'K' &&
+        (b[2] == 3 || b[2] == 5 || b[2] == 7) && (b[3] == 4 || b[3] == 6 || b[3] == 8)) return 1;
+    if (n >= 6 && !memcmp(b, "7z\xBC\xAF\x27\x1C", 6)) return 1;
+    if (n >= 0x104 && (!memcmp(b + 0x100, "HEAD", 4) || !memcmp(b + 0x100, "XCI", 3))) return 1;
+    size_t i = 0;
+    if (n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) i = 3;
+    while (i < (size_t)n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n')) i++;
+    if (i < (size_t)n) {
+        unsigned char c = b[i];
+        if (c == '<' || c == '{' || c == '[') return 0;
+        int printable = 1;
+        for (size_t k = i; k < (size_t)n && k < i + 64; k++) {
+            if (b[k] != '\r' && b[k] != '\n' && b[k] != '\t' && (b[k] < 0x20 || b[k] > 0x7E)) {
+                printable = 0;
+                break;
+            }
+        }
+        if (printable && (size_t)n - i >= 8) return 0;
+    }
+    return 1;
+}
+
+static int dl_url_host(const char* url, char* out, size_t cap) {
+    out[0] = 0;
+    const char* p = strstr(url, "://");
+    if (!p) return 0;
+    p += 3;
+    size_t n = 0;
+    while (p[n] && p[n] != '/' && p[n] != ':' && p[n] != '?' && p[n] != '#' && n + 1 < cap) {
+        out[n] = p[n];
+        n++;
+    }
+    out[n] = 0;
+    return n > 0;
+}
+
+/* Resolve A records over DNS-over-HTTPS. On console networks where a download
+   gateway's name is poisoned or filtered (the classic symptom is a TLS
+   "wrong version number" because the hijacked address answers plain HTTP on
+   :443), pinning libcurl's connection to the real IP returned by DoH with
+   CURLOPT_RESOLVE restores the verified TLS path. Returns the number of unique
+   IPv4 addresses found. */
+static int doh_lookup_a(const char* host, char ips[][48], int max_ips) {
+    int found = 0;
+    if (!host || !*host || max_ips <= 0) return 0;
+    static const char* const eps[] = {
+        "https://cloudflare-dns.com/dns-query?name=%s&type=A",
+        "https://dns.google/resolve?name=%s&type=A",
+        "https://1.1.1.1/dns-query?name=%s&type=A",
+        NULL
+    };
+    for (int e = 0; eps[e] && found == 0; e++) {
+        char url[512];
+        snprintf(url, sizeof url, eps[e], host);
+        CURL* c = curl_new();
+        if (!c) break;
+        curl_common(c, 10);
+        curl_easy_setopt(c, CURLOPT_URL, url);
+        struct curl_slist* hdr = NULL;
+        hdr = curl_slist_append(hdr, "Accept: application/dns-json");
+        curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+        membuf_t m;
+        memset(&m, 0, sizeof m);
+        m.max = 65536;
+        m.cap = 8192;
+        m.data = malloc(m.cap);
+        if (!m.data) { curl_slist_free_all(hdr); curl_dispose(c); break; }
+        m.data[0] = 0;
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
+        CURLcode rc = curl_easy_perform(c);
+        long st = 0;
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
+        curl_slist_free_all(hdr);
+        curl_dispose(c);
+        if (rc == CURLE_OK && st == 200 && m.data) {
+            cJSON* root = cJSON_Parse(m.data);
+            if (root) {
+                cJSON* ans = cJSON_GetObjectItem(root, "Answer");
+                if (cJSON_IsArray(ans)) {
+                    cJSON* it = NULL;
+                    cJSON_ArrayForEach(it, ans) {
+                        cJSON* type = cJSON_GetObjectItem(it, "type");
+                        cJSON* data = cJSON_GetObjectItem(it, "data");
+                        if (!type || !cJSON_IsNumber(type) || type->valueint != 1) continue;
+                        if (!data || !cJSON_IsString(data) || !data->valuestring) continue;
+                        struct in_addr a;
+                        if (inet_pton(AF_INET, data->valuestring, &a) != 1) continue;
+                        int dup = 0;
+                        for (int k = 0; k < found; k++) if (!strcmp(ips[k], data->valuestring)) dup = 1;
+                        if (!dup && found < max_ips) snprintf(ips[found++], 48, "%s", data->valuestring);
+                    }
+                }
+                cJSON_Delete(root);
+            }
+        }
+        free(m.data);
+    }
+    return found;
+}
+
 /* Downloads url into DL_DIR/<filename>; on success fills saved_name and returns 0. */
 static int download_to_file(job_t* j, const char* url, const char* fallback_name, long long known_total,
                             char* out_name, size_t out_cap, char* err, size_t errcap) {
@@ -4032,6 +4148,10 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
     char http_url[2048] = {0};
     int use_http = 0;
     int attempt = 0;
+    char doh_host[128] = {0};
+    char doh_ips[8][48];
+    int doh_n = 0;
+    int doh_tried = 0;
     while (attempt < 6) {
         if (j->cancel) { snprintf(err, errcap, "cancelled"); return -1; }
         if (j->paused) {
@@ -4059,6 +4179,15 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
         curl_common(c, 0);
         curl_easy_setopt(c, CURLOPT_TIMEOUT, 0L);
         curl_easy_setopt(c, CURLOPT_URL, try_url);
+        struct curl_slist* resolve_list = NULL;
+        if (!use_http && doh_n > 0 && doh_host[0] && !strncasecmp(try_url, "https://", 8)) {
+            for (int k = 0; k < doh_n; k++) {
+                char rule[200];
+                snprintf(rule, sizeof rule, "%s:443:%s", doh_host, doh_ips[k]);
+                resolve_list = curl_slist_append(resolve_list, rule);
+            }
+            if (resolve_list) curl_easy_setopt(c, CURLOPT_RESOLVE, resolve_list);
+        }
         curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, dl_header);
         curl_easy_setopt(c, CURLOPT_HEADERDATA, &d);
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, dl_write);
@@ -4086,6 +4215,7 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
         cookies_apply_browser(c, try_url);
         CURLcode rc = curl_easy_perform(c);
         long status = d.status;
+        if (resolve_list) curl_slist_free_all(resolve_list);
         curl_slist_free_all(headers);
         curl_dispose(c);
         close(fd);
@@ -4100,6 +4230,7 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
             snprintf(err, errcap, "not enough free space on the console - download stopped");
             return -1;
         }
+        int bad_content = 0;
         if (rc == CURLE_OK && (status == 200 || status == 206 || status == 416)) {
             long long size = 0;
             if (stat(part, &st) == 0) size = (long long)st.st_size;
@@ -4113,50 +4244,80 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
             }
             if (d.total > 0) j->total = d.total;
             j->got = size ? size : j->got;
-            char name[260] = {0};
-            if (d.disposition[0]) {
-                const char* fn = strcasestr(d.disposition, "filename=");
-                if (fn) {
-                    fn += 9;
-                    if (*fn == '"') {
-                        fn++;
-                        const char* q = strchr(fn, '"');
-                        size_t n = q ? (size_t)(q - fn) : strlen(fn);
-                        if (n >= sizeof name) n = sizeof name - 1;
-                        memcpy(name, fn, n);
-                        name[n] = 0;
-                    } else {
-                        size_t n = strcspn(fn, "; ");
-                        if (n >= sizeof name) n = sizeof name - 1;
-                        memcpy(name, fn, n);
-                        name[n] = 0;
+            if (!dl_file_magic_ok(part)) {
+                slog("job %d: server sent a non-archive response (type=%s size=%lld url=%.120s) - not unpacking it",
+                     j->id, d.ctype[0] ? d.ctype : "?", size, try_url);
+                unlink(part);
+                snprintf(err, errcap, "download gateway sent a web page instead of the game (blocked on this network?)");
+                bad_content = 1;
+            } else {
+                char name[260] = {0};
+                if (d.disposition[0]) {
+                    const char* fn = strcasestr(d.disposition, "filename=");
+                    if (fn) {
+                        fn += 9;
+                        if (*fn == '"') {
+                            fn++;
+                            const char* q = strchr(fn, '"');
+                            size_t n = q ? (size_t)(q - fn) : strlen(fn);
+                            if (n >= sizeof name) n = sizeof name - 1;
+                            memcpy(name, fn, n);
+                            name[n] = 0;
+                        } else {
+                            size_t n = strcspn(fn, "; ");
+                            if (n >= sizeof name) n = sizeof name - 1;
+                            memcpy(name, fn, n);
+                            name[n] = 0;
+                        }
                     }
                 }
+                if (!name[0]) url_basename(try_url, name, sizeof name);
+                if (!name[0]) snprintf(name, sizeof name, "%s", fallback_name && fallback_name[0] ? fallback_name : "download.rar");
+                char safe[260];
+                safe_filename(name, safe, sizeof safe);
+                snprintf(out_name, out_cap, "%s", safe);
+                char final_path[620];
+                snprintf(final_path, sizeof final_path, DL_DIR "/%s", safe);
+                if (rename(part, final_path) != 0) {
+                    snprintf(err, errcap, "cannot move download into place (%d)", errno);
+                    return -1;
+                }
+                return 0;
             }
-            if (!name[0]) url_basename(try_url, name, sizeof name);
-            if (!name[0]) snprintf(name, sizeof name, "%s", fallback_name && fallback_name[0] ? fallback_name : "download.rar");
-            char safe[260];
-            safe_filename(name, safe, sizeof safe);
-            snprintf(out_name, out_cap, "%s", safe);
-            char final_path[620];
-            snprintf(final_path, sizeof final_path, DL_DIR "/%s", safe);
-            if (rename(part, final_path) != 0) {
-                snprintf(err, errcap, "cannot move download into place (%d)", errno);
-                return -1;
-            }
-            return 0;
         }
-        /* transient error: retry with resume */
-        slog("job %d: download attempt %d failed rc=%d (%s) status=%ld err=%s url=%.120s", j->id, attempt + 1,
-             (int)rc, curl_easy_strerror(rc), status, curl_err[0] ? curl_err : "-", try_url);
-        snprintf(err, errcap, "download failed: %s (HTTP %ld)%s%s", curl_easy_strerror(rc), status,
-                 curl_err[0] ? " - " : "", curl_err[0] ? curl_err : "");
+        if (!bad_content) {
+            /* transient error: retry with resume */
+            slog("job %d: download attempt %d failed rc=%d (%s) status=%ld err=%s url=%.120s", j->id, attempt + 1,
+                 (int)rc, curl_easy_strerror(rc), status, curl_err[0] ? curl_err : "-", try_url);
+            snprintf(err, errcap, "download failed: %s (HTTP %ld)%s%s", curl_easy_strerror(rc), status,
+                     curl_err[0] ? " - " : "", curl_err[0] ? curl_err : "");
+        }
+        int plain_http = !use_http && !strncasecmp(url, "https://", 8) &&
+            (contains_ci(curl_err, "wrong version number") || contains_ci(curl_err, "wrong version") ||
+             contains_ci(curl_err, "wrong_version_number") || contains_ci(curl_err, "SSL3_GET_RECORD"));
+        /* A gateway that answers plain HTTP on :443 (or a block page in its
+           place) is usually a poisoned/filtered DNS answer. Ask DoH for the
+           real addresses and retry the same HTTPS URL pinned to them with
+           CURLOPT_RESOLVE - cert verification stays on. */
+        if (!use_http && !doh_tried && !strncasecmp(url, "https://", 8) &&
+            (bad_content || plain_http || rc == CURLE_SSL_CONNECT_ERROR)) {
+            doh_tried = 1;
+            if (dl_url_host(url, doh_host, sizeof doh_host)) {
+                doh_n = doh_lookup_a(doh_host, doh_ips, 8);
+                if (doh_n > 0) {
+                    slog("job %d: %s over HTTPS failed - DoH resolved %d IP(s) for %s, retrying pinned",
+                         j->id, bad_content ? "gateway page" : "TLS handshake", doh_n, doh_host);
+                    usleep(200000);
+                    continue;
+                }
+                slog("job %d: %s over HTTPS failed and DoH returned no addresses for %s", j->id,
+                     bad_content ? "gateway page" : "TLS handshake", doh_host);
+            }
+        }
         /* "wrong version number" means the peer answered plain HTTP on the
            HTTPS port (FileKeeper's fetchio.cc/dlproxy.uk gateways do this on
            some console networks). Retry the same signed URL over http://. */
-        if (!use_http && !strncasecmp(url, "https://", 8) &&
-            (contains_ci(curl_err, "wrong version number") || contains_ci(curl_err, "wrong version") ||
-             contains_ci(curl_err, "wrong_version_number") || contains_ci(curl_err, "SSL3_GET_RECORD"))) {
+        if (plain_http) {
             snprintf(http_url, sizeof http_url, "http://%.2040s", url + 8);
             use_http = 1;
             slog("job %d: TLS handshake to %s answered plain HTTP; retrying over http", j->id, url);
@@ -4166,13 +4327,14 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
         /* An auth/not-found answer on a signed URL will not change by retrying
            the same link (the FileKeeper caller re-resolves it once instead). */
         if (status == 401 || status == 403 || status == 404 || status == 410) break;
+        if (bad_content) break;
         attempt++;
         if (attempt < 6) usleep(1000000u * (unsigned)(attempt > 4 ? 4 : attempt));
     }
     long long size = 0;
     struct stat st;
     if (stat(part, &st) == 0) size = (long long)st.st_size;
-    if (known_total > 0 && size == known_total) {
+    if (known_total > 0 && size == known_total && dl_file_magic_ok(part)) {
         char safe[260];
         safe_filename(fallback_name && fallback_name[0] ? fallback_name : "download.rar", safe, sizeof safe);
         snprintf(out_name, out_cap, "%s", safe);

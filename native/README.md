@@ -17,6 +17,35 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.9.12 changes
+
+- **"archive could not be opened" fixed on networks that block the FileKeeper gateway.**
+  The reports showed 281 jobs failing that way, all with the same chain:
+  FileKeeper resolved the share link, then `https://edge01.fetchio.cc/f/...`
+  failed the TLS handshake with `SSL routines::wrong version number` (plain
+  HTTP answered on :443 — poisoned/filtered DNS or an ISP block page); the
+  v2.9.1 retry over `http://` got an HTTP 200 web page, saved it as the
+  `.rar`, and libarchive could not open it. On those consoles every FileKeeper
+  gateway job failed like that, while `direct` (berkasdrive) downloads in the
+  same session succeeded; the same signed URL fetched from a normal network
+  returns the real RAR5 file over both HTTPS and HTTP.
+- **`download_to_file()` gateway attempts now:** normal HTTPS → **DNS-over-HTTPS
+  pinned HTTPS** (`doh_lookup_a()` queries `cloudflare-dns.com`, `dns.google`
+  and `1.1.1.1` for the URL host's A records, then retries the same signed URL
+  with `CURLOPT_RESOLVE` set to those IPs; cert verification stays on) →
+  plain-HTTP retry (the v2.9.1 path, kept for gateways that genuinely speak
+  plain HTTP on :443) → clear error. The DoH retry fires once per download on
+  `CURLE_SSL_CONNECT_ERROR` / "wrong version number" / a non-archive 200 page.
+- **Block pages are rejected before unpacking.** `dl_file_magic_ok()` checks
+  the finished `.part` for a real container signature (RAR/RAR5, ZIP, 7z,
+  PFS0/NSP/NSZ/NUP, XCI `HEAD`) and rejects HTML/JSON/plain-text bodies; the
+  response `Content-Type` is captured in `dl_header()` and the log line is
+  `server sent a non-archive response (type=... size=...) - not unpacking it`.
+  The job error becomes `download gateway sent a web page instead of the game
+  (blocked on this network?)` instead of `archive could not be opened`. The
+  resumed-complete shortcut applies the same magic check.
+- Version bumped to **2.9.12** (`contentVersion` `02.009.012`).
+
 ## v2.9.11 changes
 
 - **Library tab rebuilt: navigable list + delete.**

@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.9.11-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.9.12-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99422-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -46,6 +46,32 @@ pages and files you ask it to, on your own network.
 
 ## Native PS5 app (`native/`)
 
+> **v2.9.12 - "Download failed — archive could not be opened" fixed on blocked FileKeeper networks.**
+> - **Root cause from the console reports:** 281 jobs failed with
+>   `archive could not be opened` (the screenshot error for
+>   *Mario_Kart_World_NS2_+_Emulator.rar*). In every one, FileKeeper resolved
+>   the link fine, then `https://edge01.fetchio.cc/...` failed TLS with
+>   `SSL routines::wrong version number` — the address answered **plain HTTP on
+>   :443**, the signature of a poisoned/filtered DNS answer or block page. The
+>   v2.9.1 fallback retried over `http://`, got an HTTP 200 **web/block page**,
+>   saved it under the `.rar` name, and handed it to libarchive →
+>   `archive could not be opened`. The affected consoles failed *every*
+>   FileKeeper gateway job that way while direct downloads worked; from a
+>   normal connection the same signed URL returns the real RAR5 file.
+> - **DoH-pinned HTTPS retry.** On a TLS connect / plain-HTTP-on-443 failure
+>   (or a web page where the archive should be), `switchd` resolves the URL
+>   host's real A records over DNS-over-HTTPS (Cloudflare, Google, `1.1.1.1`),
+>   pins libcurl to them with `CURLOPT_RESOLVE`, and retries the same HTTPS
+>   URL. Cert verification stays on. This bypasses a hijacked/filtered DNS
+>   answer for the gateway host and restores the real Cloudflare edge.
+> - **No more block pages accepted as archives.** Downloads are sniffed for a
+>   real container signature (RAR/RAR5, ZIP, 7z, PFS0/NSP/NSZ/NUP, XCI `HEAD`)
+>   and rejected if they look like HTML/JSON/plain text; the HTTP fallback
+>   still works when the archive really is served over HTTP, otherwise the job
+>   stops with `download gateway sent a web page instead of the game (blocked
+>   on this network?)` and logs `server sent a non-archive response (type=...,
+>   size=...)` for diagnostics.
+>
 > **v2.9.11 - rebuilt Library tab (navigate + delete) and a fuller catalogue grid.**
 > - **Library is now a proper navigable list with delete.** L1/R1 or left/right
 >   switches between **Games** and **Updates & DLC**; D-pad moves the selection
