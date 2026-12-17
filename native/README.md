@@ -17,6 +17,25 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.9.10 changes
+
+- **FileKeeper share-link 404 fixed (manual redirect + cookie replay).**
+  FileKeeper now answers a share link with `302 Location: /download` and
+  `Set-Cookie: file_code=...`; `/download` returns 404 when that cookie is
+  missing and 200 (the usual countdown page) when it is sent. libcurl's
+  automatic redirect handling lost the cookie on some consoles, so 179 jobs
+  failed with `filekeeper page unexpected (HTTP 404)` on links that were alive.
+  `resolve_filekeeper` now sets `FOLLOWLOCATION` off for the page fetch and
+  walks up to 5 redirects itself: `fk_header_cb` captures `Location` and merges
+  every `Set-Cookie` name=value pair (`fk_cookie_merge`), `fk_abs_url` resolves
+  relative Locations, and the next request gets an explicit
+  `Cookie: ...` header. If `/download` still answers 404 the share - redirect
+  chain is retried once with a fresh cookie (`filekeeper page 404
+  (cookie=yes|no) - retrying once`); a genuinely dead link still fails with
+  the same `filekeeper page unexpected (HTTP 404)` error. The capture cookie is
+  also sent on the download2 GET/POST step.
+- Version bumped to **2.9.10** (`contentVersion` `02.009.010`).
+
 ## v2.9.9 changes
 
 - **Missing-source backfill on refresh.** `crawl_thread` counts the catalogue's

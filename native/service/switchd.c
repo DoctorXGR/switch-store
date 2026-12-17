@@ -36,7 +36,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.9"
+#define SVC_VERSION "2.9.10"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -3274,12 +3274,70 @@ static void resolver_ctl_apply(CURL* c, resolver_ctl_t* r, volatile int* cancel,
 
 typedef struct {
     char location[2048];
+    char cookie[2048];
 } fk_hdr_t;
+
+/* Merge one Set-Cookie header into a single Cookie request value. Only the
+   name=value pair before the first ';' is kept; an existing pair with the
+   same name is replaced so a replayed cookie stays current. */
+static void fk_cookie_merge(fk_hdr_t* h, const char* p, size_t n) {
+    size_t e = 0;
+    while (e < n && p[e] != ';' && p[e] != '\r' && p[e] != '\n') e++;
+    while (e > 0 && (p[e - 1] == ' ' || p[e - 1] == '\t')) e--;
+    size_t s = 0;
+    while (s < e && (p[s] == ' ' || p[s] == '\t')) s++;
+    if (e <= s) return;
+    size_t plen = e - s;
+    const char* eq = (const char*)memchr(p + s, '=', plen);
+    if (!eq || eq == p + s) return;
+    size_t nlen = (size_t)(eq - (p + s));
+    if (nlen >= 128 || plen >= 1024) return;
+    char pair[1100];
+    memcpy(pair, p + s, plen);
+    pair[plen] = 0;
+
+    char out[2048];
+    size_t olen = 0;
+    int replaced = 0;
+    const char* cur = h->cookie;
+    while (*cur) {
+        const char* next = strchr(cur, ';');
+        const char* seg = cur;
+        size_t seglen = next ? (size_t)(next - cur) : strlen(cur);
+        while (seglen > 0 && (*seg == ' ' || *seg == '\t')) { seg++; seglen--; }
+        while (seglen > 0 && (seg[seglen - 1] == ' ' || seg[seglen - 1] == '\t')) seglen--;
+        const char* seq = (const char*)memchr(seg, '=', seglen);
+        int same = seq && (size_t)(seq - seg) == nlen && !strncmp(seg, pair, nlen);
+        if (same) {
+            if (!replaced && olen + 2 + plen + 1 < sizeof out) {
+                if (olen) { out[olen++] = ';'; out[olen++] = ' '; }
+                memcpy(out + olen, pair, plen);
+                olen += plen;
+                replaced = 1;
+            }
+        } else if (seglen && olen + 2 + seglen + 1 < sizeof out) {
+            if (olen) { out[olen++] = ';'; out[olen++] = ' '; }
+            memcpy(out + olen, seg, seglen);
+            olen += seglen;
+        }
+        if (!next) break;
+        cur = next + 1;
+    }
+    if (!replaced && olen + 2 + plen + 1 < sizeof out) {
+        if (olen) { out[olen++] = ';'; out[olen++] = ' '; }
+        memcpy(out + olen, pair, plen);
+        olen += plen;
+    }
+    out[olen] = 0;
+    snprintf(h->cookie, sizeof h->cookie, "%s", out);
+}
 
 static size_t fk_header_cb(char* data, size_t size, size_t n, void* ud) {
     fk_hdr_t* h = (fk_hdr_t*)ud;
     size_t len = size * n;
-    if (len > 10 && !strncasecmp(data, "location:", 9)) {
+    if (len > 11 && !strncasecmp(data, "set-cookie:", 11)) {
+        fk_cookie_merge(h, data + 11, len - 11);
+    } else if (len > 9 && !strncasecmp(data, "location:", 9)) {
         size_t s = 9;
         while (s < len && (data[s] == ' ' || data[s] == '\t')) s++;
         size_t e = len;
@@ -3291,6 +3349,30 @@ static size_t fk_header_cb(char* data, size_t size, size_t n, void* ud) {
         }
     }
     return len;
+}
+
+/* Resolve a redirect Location against the URL that produced it. */
+static int fk_abs_url(const char* base, const char* loc, char* out, size_t cap) {
+    if (!loc || !loc[0]) return 0;
+    if (!strncasecmp(loc, "http://", 7) || !strncasecmp(loc, "https://", 8)) {
+        int w = snprintf(out, cap, "%s", loc);
+        return w > 0 && (size_t)w < cap;
+    }
+    const char* sc = strstr(base, "://");
+    if (!sc) return 0;
+    size_t scheme_len = (size_t)(sc - base);
+    const char* host = sc + 3;
+    const char* slash = strchr(host, '/');
+    size_t base_len = slash ? (size_t)(slash - base) : strlen(base);
+    if (loc[0] == '/' && loc[1] == '/') {
+        int w = snprintf(out, cap, "%.*s:%s", (int)scheme_len, base, loc);
+        return w > 0 && (size_t)w < cap;
+    }
+    if (loc[0] == '/') {
+        int w = snprintf(out, cap, "%.*s%s", (int)base_len, base, loc);
+        return w > 0 && (size_t)w < cap;
+    }
+    return 0;
 }
 
 static int fk_extract_attr(const char* tag, const char* name, char* out, size_t cap) {
@@ -3350,8 +3432,8 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
     m.data = malloc(16384);
     char* enc = NULL;
     char* body = NULL;
-    char* eff = NULL;
     char effective[1024] = {0};
+    char cur_url[2400] = {0};
     char tag[3000] = {0};
     char code[128] = {0}, referer[1024] = {0}, randv[128] = {0}, method[128] = {0};
     char cdv[32] = {0}, capv[16] = {0};
@@ -3363,27 +3445,74 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
 
     curl_common(c, 45);
     curl_easy_setopt(c, CURLOPT_COOKIEFILE, ""); /* in-memory cookie jar */
-    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 6L);
-    hdr = curl_slist_append(hdr, "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-    hdr = curl_slist_append(hdr, "Accept-Language: en-US,en;q=0.9");
-    hdr = curl_slist_append(hdr, "Referer: https://romslab.com/");
-    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+    /* Drive the share -> /download redirect manually: FileKeeper sets a
+       file_code cookie on the 302 and /download answers 404 without it, but
+       libcurl's automatic redirect handling loses that cookie on some
+       console builds. Capture Location + Set-Cookie, replay /download with
+       an explicit Cookie header, and retry the chain once on 404. */
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 0L);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
-    curl_easy_setopt(c, CURLOPT_URL, share_url);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, fk_header_cb);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, &hc);
     resolver_ctl_t rctl;
-    resolver_ctl_apply(c, &rctl, cancel, 60);
-    CURLcode rc = curl_easy_perform(c);
-    long status = 0;
-    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
-    curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &eff);
-    if (eff && *eff) snprintf(effective, sizeof effective, "%s", eff);
-    if (rc == CURLE_ABORTED_BY_CALLBACK && cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
-    if (rc == CURLE_ABORTED_BY_CALLBACK) { snprintf(err, errcap, "filekeeper page timed out"); goto done; }
-    if (rc != CURLE_OK) { snprintf(err, errcap, "filekeeper page: %s", curl_easy_strerror(rc)); goto done; }
-    if (status != 200 || !strstr(m.data, "download-countdown")) {
-        snprintf(err, errcap, "filekeeper page unexpected (HTTP %ld)", status);
+    CURLcode rc = CURLE_OK;
+    int page_ok = 0;
+    long page_status = 0;
+    for (int attempt = 0; attempt < 2 && !page_ok; attempt++) {
+        hc.location[0] = 0;
+        hc.cookie[0] = 0;
+        effective[0] = 0;
+        snprintf(cur_url, sizeof cur_url, "%s", share_url);
+        page_status = 0;
+        for (int hop = 0; hop < 5; hop++) {
+            m.len = 0;
+            m.data[0] = 0;
+            hc.location[0] = 0;
+            curl_slist_free_all(hdr);
+            hdr = NULL;
+            hdr = curl_slist_append(hdr, "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+            hdr = curl_slist_append(hdr, "Accept-Language: en-US,en;q=0.9");
+            hdr = curl_slist_append(hdr, "Referer: https://romslab.com/");
+            if (hc.cookie[0]) {
+                char ck[2200];
+                snprintf(ck, sizeof ck, "Cookie: %s", hc.cookie);
+                hdr = curl_slist_append(hdr, ck);
+            }
+            curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+            curl_easy_setopt(c, CURLOPT_HTTPGET, 1L);
+            curl_easy_setopt(c, CURLOPT_URL, cur_url);
+            resolver_ctl_apply(c, &rctl, cancel, 60);
+            rc = curl_easy_perform(c);
+            page_status = 0;
+            curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &page_status);
+            if (rc == CURLE_ABORTED_BY_CALLBACK && cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
+            if (rc == CURLE_ABORTED_BY_CALLBACK) { snprintf(err, errcap, "filekeeper page timed out"); goto done; }
+            if (rc != CURLE_OK) { snprintf(err, errcap, "filekeeper page: %s", curl_easy_strerror(rc)); goto done; }
+            if ((page_status == 301 || page_status == 302 || page_status == 303 || page_status == 307 ||
+                 page_status == 308) && hc.location[0]) {
+                char nxt[2400];
+                if (fk_abs_url(cur_url, hc.location, nxt, sizeof nxt) && strcmp(nxt, cur_url) != 0) {
+                    snprintf(cur_url, sizeof cur_url, "%s", nxt);
+                    continue;
+                }
+            }
+            break;
+        }
+        snprintf(effective, sizeof effective, "%s", cur_url);
+        if (page_status == 200 && strstr(m.data, "download-countdown")) {
+            page_ok = 1;
+            break;
+        }
+        if (page_status == 404 && attempt == 0) {
+            slog("filekeeper page 404 (cookie=%s) - retrying once", hc.cookie[0] ? "yes" : "no");
+            continue;
+        }
+        break;
+    }
+    if (!page_ok) {
+        snprintf(err, errcap, "filekeeper page unexpected (HTTP %ld)", page_status);
         goto done;
     }
 
@@ -3454,6 +3583,11 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
         hdr = NULL;
         hdr = curl_slist_append(hdr, "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
         hdr = curl_slist_append(hdr, "Origin: https://filekeeper.net");
+        if (hc.cookie[0]) {
+            char ck[2200];
+            snprintf(ck, sizeof ck, "Cookie: %s", hc.cookie);
+            hdr = curl_slist_append(hdr, ck);
+        }
         {
             char refh[1200];
             snprintf(refh, sizeof refh, "Referer: %s", effective);

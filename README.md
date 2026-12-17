@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.9.9-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.9.10-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99422-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -46,6 +46,19 @@ pages and files you ask it to, on your own network.
 
 ## Native PS5 app (`native/`)
 
+> **v2.9.10 - FileKeeper share-link 404 fixed.**
+> Built from the diagnostic reports of user consoles running 2.9.9:
+> - **FileKeeper links resolve again.** FileKeeper now 302s share links to
+>   `/download` with a `file_code` cookie; `/download` answers 404 without that
+>   cookie and 200 with it (same countdown page, same parser). The resolver
+>   trusted libcurl's automatic redirect handling, which loses the cookie on
+>   some consoles - 179 jobs failed with `filekeeper page unexpected (HTTP 404)`
+>   (44 of 164 reports) even though the links were alive. `resolve_filekeeper`
+>   now captures `Location` + `Set-Cookie` from the 302 itself, replays
+>   `/download` with an explicit `Cookie` header, retries the chain once on
+>   404, and sends the cookie on the download POST/GET too.
+> - Truly dead links still report 404 after the retry.
+>
 > **v2.9.9 - missing-source backfill and slow-source tolerance.**
 > Built from the diagnostic reports of user consoles running 2.9.8:
 > - **A source that failed on the first crawl no longer stays missing forever.**
