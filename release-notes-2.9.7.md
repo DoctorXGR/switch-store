@@ -1,6 +1,6 @@
-# Switch Store v2.9.7
+# Action Man v2.9.7
 
-**Still seeing v2.4.0 / 0 games?** That is the old `PPSA99420` folder from v2.4.0–v2.9.2. Copy `PPSA99422/` into `/data/homebrew/` and launch the new **Switch Store** tile. v2.9.7 also retires an old Switch Store `PPSA99420` package automatically on first launch (only when `sce_sys/param.json` contentId contains `SWITCHSTORE`; PS5MC/Kodi is never touched).
+**Still seeing v2.4.0 / 0 games?** That is the old `PPSA99420` folder from v2.4.0–v2.9.2. Copy `PPSA99422/` into `/data/homebrew/` and launch the new **Action Man** tile. v2.9.7 also retires an old Action Man `PPSA99420` package automatically on first launch (only when `sce_sys/param.json` contentId contains `SWITCHSTORE`; PS5MC/Kodi is never touched).
 
 ## Fixed — stuck loading pages / empty-looking store
 - **App request lanes:** status, cover, downloads list, library and active-job pollers each have their own slot instead of sharing the one foreground slot catalogue/detail/download actions need. A slow cover or poll can no longer hold a page on "Loading…".

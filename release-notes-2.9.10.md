@@ -1,4 +1,4 @@
-# Switch Store v2.9.10
+# Action Man v2.9.10
 
 **FileKeeper share links resolve again on every console** — built from the diagnostic reports of user consoles running 2.9.9 on 2026-12-17.
 

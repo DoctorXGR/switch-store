@@ -1,4 +1,4 @@
-// Switch Store console service (switchd) - shared declarations.
+// Action Man console service (switchd) - shared declarations.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>

@@ -168,8 +168,8 @@ async function loadStatus() {
   const count = data.catalog.count;
   $("#subtitle").textContent =
     count > 0
-      ? `${count.toLocaleString()} Switch games · ${data.library.games} on disk`
-      : "catalogue for EglantinePS5";
+      ? `${count.toLocaleString()} games · ${data.library.games} on disk`
+      : "games catalogue";
   $("#q").placeholder = `Search ${count.toLocaleString()} games`;
   $("#lib-count").textContent = String(data.library.games);
   $("#foot-lan").textContent = data.lan[0] ? `Console address: ${data.lan[0]}` : "";

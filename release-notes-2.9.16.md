@@ -1,4 +1,4 @@
-# Switch Store v2.9.16
+# Action Man v2.9.16
 
 **share.zip downloads work now ("download gateway sent a web page instead of the game" on Red Dead Redemption and other share.zip posts), plus fixes from the console reports.**
 

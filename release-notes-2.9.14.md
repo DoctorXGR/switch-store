@@ -1,4 +1,4 @@
-# Switch Store v2.9.14
+# Action Man v2.9.14
 
 **Archive folders are now sorted automatically: base games go to `roms/`, updates/DLC go to `updates/` - including archives that hold both - and existing folders are fixed on startup.**
 

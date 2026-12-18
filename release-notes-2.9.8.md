@@ -1,4 +1,4 @@
-# Switch Store v2.9.8
+# Action Man v2.9.8
 
 **Reliability fixes for every console** — built from the diagnostic reports of user consoles still seeing partial catalogues, stuck pages or failed updates on 2.9.7. Nothing changes on the screen; the store just stops failing.
 
@@ -21,7 +21,7 @@
 - **Downloads retry themselves:** up to 3 attempts, 4 s apart, and crawl/verifier traffic pauses while the update downloads and unpacks.
 - **The updater only runs after the old app is really closed.** `updater.elf` now finds the running title with `sceLncUtilGetAppId`, waits for it to close and for the service port to go down, copies the new files, kills any respawned instance, then relaunches with up to 10 attempts (this fixes the consoles where the relaunch failed with `0x8094000c` and the old app kept running the old service).
 - The app uses the `updater.elf` bundled in the **downloaded release** rather than the old one still installed, and a lingering old service no longer deletes the staged update.
-- During the final install step the app stops auto-restarting the old service; if the app stays open after 15 s it tells you to close and reopen Switch Store.
+- During the final install step the app stops auto-restarting the old service; if the app stays open after 15 s it tells you to close and reopen Action Man.
 
 ## Fixed: diagnostics
 - The upload cooldown is now **persisted on disk** (`diag-last.txt`): one report per console per 20 minutes (3 minutes for error reports) instead of a fresh report on every app launch.

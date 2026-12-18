@@ -1,4 +1,4 @@
-// Plain HTTP/1.1 client over BSD sockets (LAN only - the Switch Store on the PC
+// Plain HTTP/1.1 client over BSD sockets (LAN only - the Action Man on the PC
 // is plain http). GET/POST into memory, and ranged downloads into a file.
 #pragma once
 #include <stddef.h>

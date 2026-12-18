@@ -1,4 +1,4 @@
-// Switch Store - native PS5 app (PPSA99422)
+// Action Man - native PS5 app (PPSA99422)
 //
 // A console-only storefront for Switch games: the bundled service payload
 // (switchd.elf, started through the console's ELF loader) fetches the romslab
@@ -34,8 +34,9 @@
 #include "json.h"
 #include "browser_dialog.h"
 #include "audio.h"
+#include "brand_am.h"
 
-#define APP_VERSION "2.9.16"
+#define APP_VERSION "2.9.17"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is
@@ -96,8 +97,8 @@
 #define C_FIELD_OPEN 0x24FFFFFFu
 #define C_WHITE   0xFFF4F4F4u
 #define C_DARK    0xFF080808u
-#define C_RED     0xFFE60012u
-#define C_RED2    0xFFFF6B7Du
+#define C_RED     0xFFFF7A1Au   /* Action Man fire-orange accent (was Switch red) */
+#define C_RED2    0xFFFFB057u
 #define C_GREEN   0xFF46D6B0u
 #define C_AMBER   0xFFF5C451u
 #define C_BLUE    0xFF7FA7FFu
@@ -401,6 +402,8 @@ static job_t* g_jobpoll_job = NULL;
 static job_t* g_diag_job = NULL;
 static int g_diag_ready_sent = 0;
 static int g_diag_error_sent = 0;
+static void* g_brand_tex = NULL;   /* embedded Action Man brand mark */
+static int g_brand_w = 0, g_brand_h = 0;
 static char g_last_crawl_err_logged[200] = ""; /* avoid logging the same crawl error every poll */
 static volatile int g_running = 1;
 static int g_catalog_shown = -1; /* total reported by the last loaded catalogue page */
@@ -2335,12 +2338,12 @@ static void draw_soft_orb(float cx, float cy, float r, uint32_t rgb, int alpha) 
 
 static void draw_background(void) {
     ui_gradient_v(0, 0, 1920, 1080, C_BG1, C_BG0);
-    /* faint top sheen + whisper of Switch red in the corner */
+    /* faint top sheen + whisper of the warm Action Man accent in the corner */
     ui_gradient_v(0, 0, 1920, 240, 0x0DFFFFFF, 0x00FFFFFF);
-    ui_gradient_h(1360, 0, 560, 260, 0x00E60012, 0x0FE60012);
+    ui_gradient_h(1360, 0, 560, 260, 0x00FF7A1A, 0x0FFF7A1A);
     /* slow drifting ambient orbs */
     double t = now_sec();
-    draw_soft_orb(1580.0f + (float)cos(t * 0.13) * 170.0f, 220.0f + (float)sin(t * 0.17) * 90.0f, 320.0f, 0xE60012,
+    draw_soft_orb(1580.0f + (float)cos(t * 0.13) * 170.0f, 220.0f + (float)sin(t * 0.17) * 90.0f, 320.0f, 0xFF7A1A,
                   0x12);
     draw_soft_orb(230.0f + (float)cos(t * 0.10 + 1.7) * 150.0f, 860.0f + (float)sin(t * 0.12 + 0.6) * 100.0f,
                   280.0f, 0x3B4BE8, 0x10);
@@ -2605,11 +2608,12 @@ static void draw_hints(const hint_t* h, int n) {
 /* ------------------------------------------------------------------ top bar */
 
 static void draw_brand_mark(int x, int y, int s) {
-    int half = s * 23 / 40;
-    ui_round_rect(x, y, half + 2, s, s / 3, C_RED);
-    ui_round_rect(x + s - half - 2, y, half + 2, s, s / 3, C_WHITE);
-    ui_circle((float)(x + s * 30 / 100), (float)(y + s * 34 / 100), (float)(s * 8 / 100), C_WHITE);
-    ui_circle((float)(x + s * 70 / 100), (float)(y + s * 66 / 100), (float)(s * 8 / 100), C_RED);
+    if (g_brand_tex) {
+        ui_img_draw(g_brand_tex, x, y, s, s);
+        return;
+    }
+    ui_round_rect(x, y, s, s, s / 4, C_RED);
+    ui_circle((float)(x + s / 2), (float)(y + s / 2), (float)(s * 18 / 100), C_WHITE);
 }
 
 static int draw_tab(int x, int y, int h, const char* label, int active, int count) {
@@ -2634,12 +2638,12 @@ static int draw_tab(int x, int y, int h, const char* label, int active, int coun
 }
 
 static void draw_topbar(void) {
-    /* hairline Switch-red accent fading out from the top-left corner */
-    ui_gradient_h(0, 0, 560, 2, 0xD9E60012u, 0x00E60012u);
+    /* hairline accent fading out from the top-left corner */
+    ui_gradient_h(0, 0, 560, 2, 0xD9FF7A1Au, 0x00FF7A1Au);
     /* brand */
     draw_brand_mark(100, 30, 40);
-    ui_text(F_MED, 154, 31, "Switch Store", C_TEXT);
-    int bw = ui_text_w(F_MED, "Switch Store");
+    ui_text(F_MED, 154, 31, "Action Man", C_TEXT);
+    int bw = ui_text_w(F_MED, "Action Man");
     int bx = 154 + bw + 14;
     char badge[32];
     snprintf(badge, sizeof badge, "PS5  Β·  v%s", APP_VERSION);
@@ -2744,8 +2748,8 @@ static void draw_catalog_sidebar(int x, int y, int w) {
         if (iy + 44 > 990) break;
         int sel = (i == app.cat_sel);
         if (sel) {
-            /* soft red halo behind the active pill, then a small Switch-red tick */
-            ui_round_rect(x - 6, iy - 4, w + 12, 50, 25, 0x1FE60012u);
+            /* soft accent halo behind the active pill, then a small accent tick */
+            ui_round_rect(x - 6, iy - 4, w + 12, 50, 25, 0x1FFF7A1Au);
             ui_round_rect(x, iy, w, 42, 21, C_WHITE);
             ui_round_rect(x + 9, iy + 13, 3, 16, 2, C_RED);
         }
@@ -3106,7 +3110,7 @@ static void draw_search_overlay(void) {
             int sel = (app.search_kr == r && app.search_kc == c);
             int is_del = !strcmp(k, "DEL");
             if (sel) ui_round_rect(x - 3, y - 3, kw + 6, kh + 6, 18, 0xFFFFFFFFu);
-            ui_round_rect(x, y, kw, kh, 15, sel ? C_WHITE : (is_del ? 0x22E60012u : C_FIELD));
+            ui_round_rect(x, y, kw, kh, 15, sel ? C_WHITE : (is_del ? 0x22FF7A1Au : C_FIELD));
             if (!sel) ui_round_rect_outline(x, y, kw, kh, 15, 1, 0x22FFFFFFu);
             uint32_t col = sel ? C_DARK : (is_del ? C_RED2 : C_TEXT);
             int tw = ui_text_w(F_MED, k);
@@ -3769,9 +3773,9 @@ static void draw_update_prompt(void) {
     unsigned int apply_age = (app.upd_apply_sent && app.upd_apply_at)
                                  ? (unsigned int)(SDL_GetTicks() - app.upd_apply_at) : 0;
     if (app.upd_apply_sent && apply_age > 15000u)
-        snprintf(sub, sizeof sub, "Update files are installed  Β·  if Switch Store didn't restart, close it and open it again");
+        snprintf(sub, sizeof sub, "Update files are installed  Β·  if Action Man didn't restart, close it and open it again");
     else if (app.upd_apply_sent)
-        snprintf(sub, sizeof sub, "%s is installing  Β·  Switch Store will restart in a moment", vtag);
+        snprintf(sub, sizeof sub, "%s is installing  Β·  Action Man will restart in a moment", vtag);
     else if (ready)
         snprintf(sub, sizeof sub, "%s is downloaded  Β·  waiting for active downloads to finish, then installing", vtag);
     else if (!strcmp(state, "extracting"))
@@ -3816,7 +3820,7 @@ static void draw_update_prompt(void) {
             fmt_bytes(app.upd_total, b, sizeof b);
             snprintf(line, sizeof line, "%s / %s  Β·  %d%%", a, b, pct);
         } else if (app.upd_apply_sent) {
-            snprintf(line, sizeof line, "%s", apply_age > 15000u ? "Close and reopen Switch Store to finish"
+            snprintf(line, sizeof line, "%s", apply_age > 15000u ? "Close and reopen Action Man to finish"
                                                                   : "Launching the updaterβ€¦");
         } else if (ready) {
             snprintf(line, sizeof line, "Ready to install β€” waiting for downloads to finish");
@@ -4496,7 +4500,7 @@ int main(void) {
         snprintf(old, sizeof old, "%s.old", LOG_FALLBACK_FILE);
         rename(LOG_FALLBACK_FILE, old);
     }
-    logmsg("Switch Store %s booting", APP_VERSION);
+    logmsg("Action Man %s booting", APP_VERSION);
     memset(&app, 0, sizeof app);
     app.gen = 1;
     app.sort_idx = 0;
@@ -4504,6 +4508,8 @@ int main(void) {
     if (app.autotest_url[0]) logmsg("autotest url: %s", app.autotest_url);
 
     if (ui_init() != 0) { logmsg("ui_init failed"); return 1; }
+    g_brand_tex = ui_img_load(brand_am_png, brand_am_png_len, &g_brand_w, &g_brand_h);
+    logmsg("brand mark: %s (%dx%d)", g_brand_tex ? "loaded" : "missing", g_brand_w, g_brand_h);
     if (audio_init() != 0) logmsg("audio: disabled (%s)", SDL_GetError());
     else logmsg("audio: chill soundtrack playing");
     pad_open();

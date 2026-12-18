@@ -5,8 +5,8 @@
   --line: #232833;
   --text: #e9ecf1;
   --muted: #8b93a3;
-  --red: #e60012;
-  --red-soft: #ff3b4a;
+  --red: #ff7a1a;
+  --red-soft: #ffb057;
   --ok: #38d39f;
   --warn: #f0b429;
   --radius: 14px;
@@ -51,20 +51,14 @@ a { color: inherit; }
 .brand p { font-size: 12px; color: var(--muted); }
 
 .logo {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  background: linear-gradient(160deg, var(--red), #8c0009);
-  box-shadow: 0 6px 18px rgba(230, 0, 18, 0.35);
-  position: relative;
-}
-.logo::after {
-  content: "";
-  position: absolute;
-  inset: 9px;
-  border: 2px solid rgba(255, 255, 255, 0.85);
-  border-radius: 6px 6px 10px 10px;
-  border-top-color: transparent;
+  width: 42px;
+  height: 42px;
+  flex: none;
+  border-radius: 50%;
+  background: #000;
+  object-fit: cover;
+  display: block;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06), 0 6px 18px rgba(255, 122, 26, 0.35);
 }
 
 .search {
@@ -122,7 +116,7 @@ button, select {
   padding: 11px 20px;
   font-weight: 600;
   color: #fff;
-  box-shadow: 0 8px 22px rgba(230, 0, 18, 0.28);
+  box-shadow: 0 8px 22px rgba(255, 122, 26, 0.28);
 }
 .primary:hover { background: var(--red-soft); }
 .primary:disabled { opacity: 0.5; cursor: default; box-shadow: none; }
@@ -374,7 +368,7 @@ code { font: 12.5px/1.5 ui-monospace, monospace; color: #b9c4d6; }
 .job-state.ready { color: var(--ok); }
 .job-state.failed { color: var(--red-soft); }
 .bar { height: 5px; border-radius: 4px; background: #20252f; margin: 9px 0 7px; overflow: hidden; }
-.bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--red), #ff7a85); width: 0%; transition: width 0.4s ease; }
+.bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--red), #ffc27a); width: 0%; transition: width 0.4s ease; }
 .job-sub { font-size: 11px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; }
 .job-actions { display: flex; gap: 6px; margin-top: 8px; }
 .job-actions button { font-size: 12px; border: 1px solid var(--line); border-radius: 8px; padding: 4px 9px; }

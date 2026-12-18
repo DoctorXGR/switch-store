@@ -1,4 +1,4 @@
-// Dev helper payload: (re)launches Switch Store (PPSA99422) on the PS5 and
+// Dev helper payload: (re)launches Action Man (PPSA99422) on the PS5 and
 // brings it to the front. Works from an elfldr (port 9021) payload context.
 //
 //   prospero-clang -O2 ps5launch.c -lSceUserService -lSceSystemService -lSceSysmodule -lSceNet -o ps5launch.elf

@@ -1,4 +1,4 @@
-// Procedural chill soundtrack for Switch Store.
+// Procedural chill soundtrack for Action Man.
 //
 // Everything here is synthesised from scratch in the audio callback: a slow
 // four-chord D-major ambient pad, soft sub bass, a sparse pentatonic pluck

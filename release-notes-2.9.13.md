@@ -1,4 +1,4 @@
-# Switch Store v2.9.13
+# Action Man v2.9.13
 
 **"Archive error at 100%" fixed, the catalogue no longer stalls at page 5/5, and Square can't cancel your download any more.**
 

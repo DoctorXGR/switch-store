@@ -1,4 +1,4 @@
-// Switch Store console service (switchd) - runs as a PS5 payload started by
+// Action Man console service (switchd) - runs as a PS5 payload started by
 // the console's elfldr (port 9021) or any payload loader. Everything is
 // fetched on the console: romslab catalogue + covers + post links, console-side
 // FileKeeper/Pixeldrain link resolution, direct HTTPS downloads and archive
@@ -37,7 +37,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.16"
+#define SVC_VERSION "2.9.17"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -6024,7 +6024,7 @@ static int update_check_run(void) {
         size_t blen = 0;
         long status = 0;
         char eff[512] = "", err[200] = "";
-        int rc = update_http_get(api, "Accept: application/vnd.github+json", "SwitchStore-Updater/1.0",
+        int rc = update_http_get(api, "Accept: application/vnd.github+json", "ActionMan-Updater/1.0",
                                  &body, &blen, &status, 2 * 1024 * 1024, eff, sizeof eff, err, sizeof err);
         if (rc != 0 || !update_resp_ok(status, body, blen)) {
             if (rc != 0) snprintf(why, sizeof why, "API: %s", err[0] ? err : "transport error");
@@ -6564,7 +6564,7 @@ static int diag_upload_file(const char* local, const char* filename, const char*
     curl_easy_setopt(c, CURLOPT_READFUNCTION, diag_read_cb);
     curl_easy_setopt(c, CURLOPT_READDATA, f);
     curl_easy_setopt(c, CURLOPT_INFILESIZE_LARGE, (curl_off_t)sz);
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "SwitchStore-Diag/" SVC_VERSION);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "ActionMan-Diag/" SVC_VERSION);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
@@ -6704,7 +6704,7 @@ static void diag_upload_now(const char* reason_in) {
     struct tm* tmv = localtime(&t);
     char ts[32] = "";
     if (tmv) strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", tmv);
-    fprintf(out, "Switch Store diagnostic report\nversion=%s install-id=%s reason=%s time=%s\n",
+    fprintf(out, "Action Man diagnostic report\nversion=%s install-id=%s reason=%s time=%s\n",
             SVC_VERSION, install_id, reason, ts);
     fprintf(out, "games: visible=%d total=%d excluded=%d pending=%d\n", visible, total, excluded, pending);
     fprintf(out, "crawl: running=%d page=%d/%d err=%s\nupdate: %s %s\n",
@@ -6718,7 +6718,7 @@ static void diag_upload_now(const char* reason_in) {
 
     char fname[120];
     snprintf(fname, sizeof fname, "switchstore-%s-%ld.log", SVC_VERSION, (long)t);
-    int rc = diag_upload_file(DIAG_REPORT_FILE, fname, "Switch Store diagnostics", msg);
+    int rc = diag_upload_file(DIAG_REPORT_FILE, fname, "Action Man diagnostics", msg);
     pthread_mutex_lock(&g_diag_lock);
     if (rc != 0) snprintf(g_diag_last_info, sizeof g_diag_last_info, "failed (%s)", reason);
     pthread_mutex_unlock(&g_diag_lock);

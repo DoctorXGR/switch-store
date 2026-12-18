@@ -367,7 +367,7 @@ int http_request(const char* method, const char* url, const char* token, const c
     size_t rcap = 1024 + strlen(path) + strlen(host) + (token ? strlen(token) : 0) + blen;
     char* req = (char*)malloc(rcap);
     if (!req) { close(fd); errset(err, errlen, "out of memory"); return -1; }
-    int n = snprintf(req, rcap, "%s %s HTTP/1.1\r\nHost: %s:%d\r\nUser-Agent: switch-store-ps5/1.0\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nConnection: close\r\n",
+    int n = snprintf(req, rcap, "%s %s HTTP/1.1\r\nHost: %s:%d\r\nUser-Agent: action-man-ps5/1.0\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nConnection: close\r\n",
                      method, path, host, port);
     if (token && token[0]) n += snprintf(req + n, rcap - (size_t)n, "Authorization: Bearer %s\r\n", token);
     if (body) n += snprintf(req + n, rcap - (size_t)n, "Content-Type: application/json\r\nContent-Length: %zu\r\n", blen);
@@ -423,7 +423,7 @@ int http_download(const char* url, const char* token, const char* dest, long lon
         size_t rcap = 1024 + strlen(path) + strlen(host) + (token ? strlen(token) : 0);
         char* req = (char*)malloc(rcap);
         if (!req) { close(fd); errset(err, errlen, "out of memory"); return -1; }
-        int n = snprintf(req, rcap, "GET %s HTTP/1.1\r\nHost: %s:%d\r\nUser-Agent: switch-store-ps5/1.0\r\nAccept: */*\r\nConnection: close\r\n",
+        int n = snprintf(req, rcap, "GET %s HTTP/1.1\r\nHost: %s:%d\r\nUser-Agent: action-man-ps5/1.0\r\nAccept: */*\r\nConnection: close\r\n",
                          path, host, port);
         if (token && token[0]) n += snprintf(req + n, rcap - (size_t)n, "Authorization: Bearer %s\r\n", token);
         if (have > 0) n += snprintf(req + n, rcap - (size_t)n, "Range: bytes=%lld-\r\n", have);

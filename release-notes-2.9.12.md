@@ -1,4 +1,4 @@
-# Switch Store v2.9.12
+# Action Man v2.9.12
 
 **"Download failed — archive could not be opened" fixed on consoles whose network blocks the FileKeeper gateway.**
 

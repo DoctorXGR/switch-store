@@ -1,0 +1,188 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 750 750" width="750" height="750" role="img" aria-label="Action Man logo">
+  <title>Action Man</title>
+  <defs>
+    <!-- badge -->
+    <linearGradient id="orangeRing" x1="0.12" y1="0.04" x2="0.88" y2="0.96">
+      <stop offset="0" stop-color="#ffc247"/>
+      <stop offset="0.36" stop-color="#ff9a22"/>
+      <stop offset="0.7" stop-color="#f57c0d"/>
+      <stop offset="1" stop-color="#d85c00"/>
+    </linearGradient>
+    <linearGradient id="ringSheen" x1="0.05" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.3"/>
+      <stop offset="0.42" stop-color="#fff" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="silverRing" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#f2f5f8"/>
+      <stop offset="0.35" stop-color="#b9c4cf"/>
+      <stop offset="0.68" stop-color="#8c98a6"/>
+      <stop offset="1" stop-color="#cbd4de"/>
+    </linearGradient>
+    <radialGradient id="innerBlack" cx="0.42" cy="0.34" r="0.8">
+      <stop offset="0" stop-color="#121315"/>
+      <stop offset="0.56" stop-color="#08090a"/>
+      <stop offset="1" stop-color="#000"/>
+    </radialGradient>
+
+    <!-- orange letter -->
+    <linearGradient id="orangeMain" x1="0.15" y1="0.02" x2="0.72" y2="0.96">
+      <stop offset="0" stop-color="#ffc34a"/>
+      <stop offset="0.3" stop-color="#ffa126"/>
+      <stop offset="0.58" stop-color="#ff8a16"/>
+      <stop offset="0.82" stop-color="#ef7406"/>
+      <stop offset="1" stop-color="#cf5c00"/>
+    </linearGradient>
+    <linearGradient id="orangeTop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff1cc"/>
+      <stop offset="1" stop-color="#ffc770"/>
+    </linearGradient>
+    <linearGradient id="orangeLeft" x1="0" y1="0" x2="0.25" y2="1">
+      <stop offset="0" stop-color="#fff4d8"/>
+      <stop offset="0.45" stop-color="#ffd993"/>
+      <stop offset="0.82" stop-color="#f5b354"/>
+      <stop offset="1" stop-color="#e79a31"/>
+    </linearGradient>
+    <linearGradient id="orangeRight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#d9810e"/>
+      <stop offset="0.45" stop-color="#a15900"/>
+      <stop offset="1" stop-color="#633100"/>
+    </linearGradient>
+    <linearGradient id="orangeBottomLeft" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#d38b1d"/>
+      <stop offset="1" stop-color="#844a04"/>
+    </linearGradient>
+    <linearGradient id="orangeBottomRight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#964f00"/>
+      <stop offset="1" stop-color="#562900"/>
+    </linearGradient>
+    <linearGradient id="holeBeige" x1="0.2" y1="0" x2="0.7" y2="1">
+      <stop offset="0" stop-color="#fff1cb"/>
+      <stop offset="0.55" stop-color="#ffdc9a"/>
+      <stop offset="1" stop-color="#eeb04b"/>
+    </linearGradient>
+    <linearGradient id="holeDark" x1="0.3" y1="0" x2="0.6" y2="1">
+      <stop offset="0" stop-color="#24180b"/>
+      <stop offset="0.4" stop-color="#0b0806"/>
+      <stop offset="1" stop-color="#030303"/>
+    </linearGradient>
+    <linearGradient id="creaseGold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffe8b4"/>
+      <stop offset="0.55" stop-color="#f4c46b"/>
+      <stop offset="1" stop-color="#bf7c15"/>
+    </linearGradient>
+
+    <!-- steel right half -->
+    <linearGradient id="steelCap" x1="0.25" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#fbfcfd"/>
+      <stop offset="0.5" stop-color="#dbe2ea"/>
+      <stop offset="1" stop-color="#aeb9c6"/>
+    </linearGradient>
+    <linearGradient id="steelStripe" x1="0.7" y1="0" x2="0.2" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.5" stop-color="#e4e9ef"/>
+      <stop offset="1" stop-color="#b9c4d0"/>
+    </linearGradient>
+    <linearGradient id="steelSwoosh" x1="0.84" y1="0.06" x2="0.2" y2="0.95">
+      <stop offset="0" stop-color="#f8fafc"/>
+      <stop offset="0.28" stop-color="#e3e9ef"/>
+      <stop offset="0.55" stop-color="#c1ccd7"/>
+      <stop offset="0.8" stop-color="#9eabb9"/>
+      <stop offset="1" stop-color="#8693a1"/>
+    </linearGradient>
+    <linearGradient id="steelFin" x1="0.6" y1="0" x2="0.28" y2="1">
+      <stop offset="0" stop-color="#fcfdfe"/>
+      <stop offset="0.45" stop-color="#dfe5ec"/>
+      <stop offset="1" stop-color="#b3bfcb"/>
+    </linearGradient>
+    <linearGradient id="darkBlade" x1="0.1" y1="0" x2="0.82" y2="1">
+      <stop offset="0" stop-color="#17191c"/>
+      <stop offset="0.5" stop-color="#0b0c0e"/>
+      <stop offset="1" stop-color="#040405"/>
+    </linearGradient>
+
+    <!-- brushed metal texture -->
+    <pattern id="brushed" width="16" height="16" patternUnits="userSpaceOnUse" patternTransform="rotate(31)">
+      <path d="M0 2H16 M0 9H16" stroke="#fff" stroke-opacity="0.55" stroke-width="0.5"/>
+      <path d="M0 4.5H16 M0 12.5H7 M9 12.5H16" stroke="#000" stroke-opacity="0.55" stroke-width="0.6"/>
+      <path d="M0 15H16" stroke="#fff" stroke-opacity="0.28" stroke-width="0.4"/>
+    </pattern>
+
+    <filter id="kShadow" x="-12%" y="-12%" width="124%" height="128%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="5" stdDeviation="4.5" flood-color="#000" flood-opacity="0.7"/>
+    </filter>
+
+    <path id="blade" d="M 508 170 L 628 170 L 610 214 C 622 242 622 268 615 306 C 607 350 602 436 594 500 L 588 557 L 400 557 L 390 538 L 458 176 Z"/>
+    <path id="cap" d="M 500 106 C 531 123 559 143 576 158 L 494 158 C 500 140 506 122 500 106 Z"/>
+    <path id="stripe" d="M 483 174 L 518 174 C 498 218 474 262 448 294 C 436 309 426 326 419 342 C 437 288 460 224 483 174 Z"/>
+    <path id="swoosh" d="M 610 214 C 642 250 667 312 672 382 C 675 438 661 488 630 526 C 616 543 603 556 590 567 C 574 602 520 657 375 672 C 320 676 262 660 226 628 C 252 604 270 582 283 557 L 588 557 C 600 510 606 440 612 372 C 616 320 619 266 610 214 Z"/>
+    <path id="fin" d="M 492 384 L 419 557 L 485 557 Z"/>
+    <path id="orangeBody" d="M 222 159 L 449 159 L 401 538 L 284 538 L 102 548 L 273 222 Z"/>
+  </defs>
+
+  <!-- black background -->
+  <rect width="750" height="750" fill="#000"/>
+
+  <!-- outer orange ring -->
+  <circle cx="375" cy="375" r="354" fill="none" stroke="url(#orangeRing)" stroke-width="32"/>
+  <circle cx="375" cy="375" r="354" fill="none" stroke="url(#ringSheen)" stroke-width="32"/>
+  <circle cx="375" cy="375" r="369.2" fill="none" stroke="#ffe0a3" stroke-opacity="0.4" stroke-width="1.2"/>
+  <circle cx="375" cy="375" r="338.7" fill="none" stroke="#8f3d00" stroke-opacity="0.4" stroke-width="1.4"/>
+
+  <!-- silver ring + black centre -->
+  <circle cx="375" cy="375" r="329.5" fill="none" stroke="url(#silverRing)" stroke-width="11"/>
+  <circle cx="375" cy="375" r="335" fill="none" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.8"/>
+  <circle cx="375" cy="375" r="324" fill="url(#innerBlack)"/>
+  <circle cx="375" cy="375" r="322.5" fill="none" stroke="#000" stroke-opacity="0.7" stroke-width="3"/>
+
+  <!-- K monogram -->
+  <g filter="url(#kShadow)">
+    <!-- dark right blade -->
+    <use href="#blade" fill="url(#darkBlade)"/>
+    <use href="#blade" fill="url(#brushed)" opacity="0.2"/>
+
+    <!-- steel top cap -->
+    <use href="#cap" fill="url(#steelCap)"/>
+    <path d="M 500 106 C 531 123 559 143 576 158 L 531 158 C 522 136 512 119 500 106 Z" fill="#6f7c8b" opacity="0.38"/>
+    <use href="#cap" fill="url(#brushed)" opacity="0.18"/>
+
+    <!-- upper bright bevel -->
+    <use href="#stripe" fill="url(#steelStripe)"/>
+    <use href="#stripe" fill="url(#brushed)" opacity="0.2"/>
+    <path d="M 483 174 L 518 174 C 498 218 474 262 448 294 C 436 309 426 326 419 342" fill="none" stroke="#ffffff" stroke-opacity="0.45" stroke-width="0.9"/>
+
+    <!-- lower-right steel sweep + base -->
+    <use href="#swoosh" y="6" fill="#6b7785"/>
+    <use href="#swoosh" fill="url(#steelSwoosh)"/>
+    <use href="#swoosh" fill="url(#brushed)" opacity="0.22"/>
+    <path d="M 610 214 C 642 250 667 312 672 382" fill="none" stroke="#ffffff" stroke-opacity="0.55" stroke-width="1.1"/>
+    <path d="M 588 557 C 600 510 606 440 612 372 C 616 320 619 266 610 214" fill="none" stroke="#000" stroke-opacity="0.22" stroke-width="1.2"/>
+    <path d="M 283 557 L 588 557" fill="none" stroke="#ffffff" stroke-opacity="0.32" stroke-width="0.9"/>
+
+    <!-- lower-left steel fin -->
+    <use href="#fin" fill="url(#steelFin)"/>
+    <path d="M 492 384 L 485 557 L 477 557 Z" fill="#8e9bab" opacity="0.82"/>
+    <use href="#fin" fill="url(#brushed)" opacity="0.18"/>
+
+    <!-- orange letter body -->
+    <use href="#orangeBody" fill="url(#orangeMain)"/>
+    <use href="#orangeBody" fill="url(#brushed)" opacity="0.16"/>
+
+    <!-- orange bevels -->
+    <path d="M 222 159 L 449 159 L 442 173 L 234 173 Z" fill="url(#orangeTop)"/>
+    <path d="M 273 222 L 296 222 L 120 540 L 102 548 Z" fill="url(#orangeLeft)"/>
+    <path d="M 442 173 L 449 159 L 401 538 L 390 538 Z" fill="url(#orangeRight)"/>
+    <path d="M 102 548 L 284 552 L 284 538 L 120 538 Z" fill="url(#orangeBottomLeft)"/>
+    <path d="M 284 538 L 401 538 L 407 552 L 284 552 Z" fill="url(#orangeBottomRight)"/>
+
+    <!-- triangular counter + bevels -->
+    <path d="M 315 352 L 250 470 L 308 470 Z" fill="url(#holeBeige)"/>
+    <path d="M 316 365 L 256 467 L 296 467 Z" fill="url(#holeDark)"/>
+    <path d="M 300 468 L 287 552 L 278 552 L 292 468 Z" fill="url(#creaseGold)"/>
+
+    <!-- crisp edge highlights -->
+    <path d="M 222 159 L 449 159" fill="none" stroke="#fff3d4" stroke-opacity="0.7" stroke-width="1.2"/>
+    <path d="M 273 222 L 102 548" fill="none" stroke="#fff3d6" stroke-opacity="0.55" stroke-width="1"/>
+    <path d="M 234 173 L 442 173" fill="none" stroke="#b86700" stroke-opacity="0.4" stroke-width="1"/>
+  </g>
+</svg>

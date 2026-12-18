@@ -51,7 +51,7 @@ int ui_init(void) {
         return -1;
     }
     if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) logmsg("ui: gamecontroller failed: %s", SDL_GetError());
-    g_win = SDL_CreateWindow("Switch Store", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1920, 1080,
+    g_win = SDL_CreateWindow("Action Man", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1920, 1080,
                              SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_SHOWN);
     if (!g_win) {
         logmsg("ui: SDL_CreateWindow failed: %s", SDL_GetError());

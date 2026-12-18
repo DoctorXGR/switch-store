@@ -1,11 +1,11 @@
-// Switch Store self-update payload (updater.elf).
+// Action Man self-update payload (updater.elf).
 //
 // The console service (switchd) downloads a newer GitHub release zip and
 // unpacks only PPSA99422/ into /data/switchstore/update/stage/PPSA99422. The
 // SDL app then streams this payload to the console's ELF loader (port 9021)
 // and the updater:
 //   1. stops the running switchd service (POST /api/shutdown) and waits for it
-//   2. closes the running Switch Store title (PPSA99422)
+//   2. closes the running Action Man title (PPSA99422)
 //   3. copies the staged PPSA99422/ tree over /data/homebrew/PPSA99422
 //   4. records the applied release tag and relaunches PPSA99422 (retrying the
 //      launch until the system accepts it)
@@ -218,7 +218,7 @@ static int app_running_id(void) {
     return id >= 0 ? id : -1;
 }
 
-/* Close the running Switch Store title. Prefers the exact app id reported by
+/* Close the running Action Man title. Prefers the exact app id reported by
    sceLncUtilGetAppId; falls back to probing the launcher's app id slots
    (0xa + 0x2000*n) when the console does not answer GetAppId. A stopped app
    is essential: a surviving old instance would relaunch the OLD switchd and

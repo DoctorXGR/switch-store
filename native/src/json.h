@@ -1,4 +1,4 @@
-// Tiny JSON DOM for the Switch Store app. Handles objects, arrays, strings
+// Tiny JSON DOM for the Action Man app. Handles objects, arrays, strings
 // (with \uXXXX escapes), numbers, booleans and null. Enough for the store API.
 #pragma once
 #include <stddef.h>

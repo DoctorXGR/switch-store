@@ -1,7 +1,7 @@
 <div align="center">
-  <img src="docs/icon.png" width="140" alt="Switch Store icon">
+  <img src="docs/icon.png" width="140" alt="Action Man icon">
 
-  # Switch Store
+  # Action Man
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
@@ -13,17 +13,17 @@
 </div>
 
 > [!IMPORTANT]
-> **Official builds only.** Switch Store is published only from the
+> **Official builds only.** Action Man is published only from the
 > [DoctorXGR/switch-store releases page](https://github.com/DoctorXGR/switch-store/releases/latest).
 > Builds from forks or mirrors are stale and unsupported.
 
-![Switch Store web storefront](docs/screenshot-web.png)
+![Action Man web storefront](docs/screenshot-web.png)
 
 ---
 
 ## What is this?
 
-Switch Store started as a LAN storefront that fed a **RomM** feed to
+Action Man started as a LAN storefront that fed a **RomM** feed to
 **EglantinePS5** (the experimental Switch 2 emulator port for PS5). It has grown
 into two things that share one catalogue:
 
@@ -34,7 +34,7 @@ into two things that share one catalogue:
 
 ```
  ┌────────────────────── PS5 (PPSA99422) ──────────────────────┐
- │  Switch Store SDL UI          switchd.elf (service payload) │
+ │  Action Man SDL UI          switchd.elf (service payload) │
  │  categories · cover grid  ──►  catalogue crawl (romslab)    │
  │  detail · downloads            link verification / resolve  │
  │  library · progress            HTTPS download · unpack      │
@@ -51,6 +51,14 @@ pages and files you ask it to, on your own network.
 
 ## Native PS5 app (`native/`)
 
+> **v2.9.17 - the storefront is now Action Man (new name, new icon, new accent colour).**
+> - **New name:** "Switch Store" is now **Action Man** everywhere the app shows a name - the PS5 home-screen tile (`sce_sys/param.json` `titleName`), the native app top bar and window title, the web storefront title/header, the launch script (now `ActionMan.bat`) and the docs.
+> - **New icon:** Action Man from the 1995 cartoon replaces the Switch-logo icon on the PS5 tile (`sce_sys/icon0.png`), the web header/favicon and `docs/icon.png`.
+> - **Native top bar:** draws the Action Man mark instead of the two-panel Switch-style mark; the Switch red accent (`#e60012`) becomes a fire-orange accent (`#ff7a1a`) in the native UI and the web storefront.
+> - **Web subtitle:** no longer says "Switch games" / "catalogue for EglantinePS5" - it reads "games - N on disk".
+> - **Unchanged for compatibility:** title id (`PPSA99422`), contentId (`...SWITCHSTORE00001`), install paths and the release asset name (`SwitchStore-PPSA99422-*.zip`), so existing installs update in place and legacy PPSA99420 cleanup still works. Diagnostics header/notification and User-Agent strings now say Action Man.
+> - Version 2.9.17 (`contentVersion` `02.009.017`).
+>
 > **v2.9.16 - share.zip downloads fixed (Red Dead Redemption "download gateway sent a web page"), plus report fixes.**
 > - **share.zip links resolve on the console:** `https://share.zip/file/<id>#Name.7z` links (nswitchroms.net / romsns.net "Download ROM") were misread as direct archives because the URL ends in `.7z` after the `#`, so the download saved the share page HTML and stopped with "download gateway sent a web page instead of the game (blocked on this network?)". `switchd` now reads the file metadata from `api.share.zip`, solves the site's Cap challenge (50 SHA-256 proof-of-work hashes + the generated instrumentation arithmetic, in `sharezip.c`) and gets the signed download URL from `POST /public/files/<id>/download`. Because that URL expires after ~5 minutes, an interrupted/resumed share.zip transfer re-resolves the link and resumes the `.part` file. Password-protected or email-verification shares report that plainly. The `#Name.7z` fragment is used as the option filename.
 > - **Game detail on slow links:** the on-demand romslab post fetch timed out at 10 s (`154183 bytes received` in the v2.9.15 `detail-error` report) and showed an error; the budget is 18 s now (verifier 25 s).
@@ -185,9 +193,9 @@ pages and files you ask it to, on your own network.
 >
 > **v2.9.7 — stuck loading pages fixed, smaller API pages, automatic
 > diagnostics upload.** If you still see **v2.4.0 / 0 games**: that is the old
-> `PPSA99420` Switch Store folder. Copy `PPSA99422/` to `/data/homebrew/` and
-> launch the new **Switch Store** tile; v2.9.7 also retires an old
-> `PPSA99420` Switch Store package automatically on launch (PS5MC/Kodi is not
+> `PPSA99420` Action Man folder. Copy `PPSA99422/` to `/data/homebrew/` and
+> launch the new **Action Man** tile; v2.9.7 also retires an old
+> `PPSA99420` Action Man package automatically on launch (PS5MC/Kodi is not
 > touched). What changed:
 > - **No more stuck pages from request-slot starvation.** The app's status,
 >   cover, downloads, library and job pollers now have their own request lanes
@@ -290,7 +298,7 @@ pages and files you ask it to, on your own network.
 
 > **v2.9.3 — new unique title ID `PPSA99422` (one-time manual reinstall).**
 > - `PPSA99420` is already used by **PS5MC (Kodi)** and a fork listing on the
->   PS5 homebrew catalog, so a console could only hold one of them. Switch Store
+>   PS5 homebrew catalog, so a console could only hold one of them. Action Man
 >   is now its own title: **`PPSA99422`** (folder `PPSA99422/`, `titleId`,
 >   `contentId`, `conceptId` and every updater/launch path updated).
 > - **Installing v2.9.3:** copy the `PPSA99422/` folder from the release zip to
@@ -524,7 +532,7 @@ pages and files you ask it to, on your own network.
    in the usual jailbreak stack, or USB).
 3. A folder loader such as **ShadowMountPlus** registers it on the home screen
    within a few seconds.
-4. Launch **Switch Store**. If `elfldr` is running (part of nexHEN / etaHEN;
+4. Launch **Action Man**. If `elfldr` is running (part of nexHEN / etaHEN;
    Configuration → Services → ELF Loader), the app starts `switchd.elf`
    automatically from its own package (`/app0/switchd.elf`). If no ELF loader
    answers, v2.9.0 starts the same service inside the app — that needs the
@@ -584,7 +592,7 @@ console (FTP), e.g. with `native/tools/deploy.ps1`:
 powershell -File native\tools\deploy.ps1 -Host_ <console-ip>
 ```
 
-Close Switch Store first — `eboot.bin` cannot be overwritten while the app is
+Close Action Man first — `eboot.bin` cannot be overwritten while the app is
 running. Full details, layout and gotchas: [`native/README.md`](native/README.md).
 
 ---
@@ -596,7 +604,7 @@ storefront on your LAN and speaks the RomM API that EglantinePS5's Library
 understands. Node 22+; 7-Zip or Windows' bundled `tar` for archive extraction.
 
 ```
-SwitchStore.bat          # or: node server.mjs
+ActionMan.bat          # or: node server.mjs
 ```
 
 Console prints the LAN address and token. The storefront opens at
@@ -688,10 +696,10 @@ Verified on a real PS5 (firmware 13.60):
   (freeBytes 0 marks the in-process path), full crawl completes, a direct test
   zip downloads + unpacks into `/data/eglantineps5/roms` and is recorded in
   `library.tsv`; logs clean
-- v2.8.0 app boots ("Switch Store 2.8.0 booting"), bundled service reports
+- v2.8.0 app boots ("Action Man 2.8.0 booting"), bundled service reports
   `switchd 2.8.0`, Library `/api/library` lists the downloaded NSP, and the
   GitHub release check reports up to date / stages a newer release.
-- v2.7.0 app boots ("Switch Store 2.7.0 booting"), bundled service reports
+- v2.7.0 app boots ("Action Man 2.7.0 booting"), bundled service reports
   2.7.0, catalogue loads 3,919 playable games
 - v2.7.0 live dlarchive download on console: paused at 236,256 bytes → state
   `paused` with byte counter frozen for 1.5 s (`.part` kept) → resumed and
@@ -801,7 +809,7 @@ pause/resume/cancel path is verified there (see above).
 
 ## Support
 
-Switch Store is free to use. If it's useful to you and you'd like to say
+Action Man is free to use. If it's useful to you and you'd like to say
 thanks: **[ko-fi.com/action_man](https://ko-fi.com/action_man)** ☕
 
 Not affiliated with Nintendo, romslab.com, or the EglantinePS5 authors. Built for

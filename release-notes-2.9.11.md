@@ -1,4 +1,4 @@
-# Switch Store v2.9.11
+# Action Man v2.9.11
 
 **A rebuilt Library tab you can navigate and delete from — plus a fuller, nicer catalogue grid.**
 

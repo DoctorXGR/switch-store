@@ -1,4 +1,4 @@
-# Switch Store v2.9.15
+# Action Man v2.9.15
 
 **Every console counts once now, and downloads show how long is left.**
 

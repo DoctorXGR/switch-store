@@ -3,7 +3,7 @@
 // Orbit Store / BlackBox do on a jailbroken console) for the ready download
 // URL, then validate it with a 16-byte ranged request before using it.
 // Structure follows Orbit Store's browser_platform.c / browser_scan.c
-// (GPL-3.0-or-later) - rewritten for the Switch Store service.
+// (GPL-3.0-or-later) - rewritten for the Action Man service.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif

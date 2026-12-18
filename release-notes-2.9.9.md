@@ -1,4 +1,4 @@
-# Switch Store v2.9.9
+# Action Man v2.9.9
 
 **Catalogue backfill and slow-source tolerance** — built from the diagnostic reports of user consoles running 2.9.8 on 2026-12-17.
 

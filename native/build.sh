@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the native Switch Store PS5 app (PPSA99422).
+# Build the native Action Man PS5 app (PPSA99422).
 #
 # Run inside WSL where the PS5 payload SDK lives (from the repo root):
 #   bash native/build.sh
