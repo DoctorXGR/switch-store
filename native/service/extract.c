@@ -210,12 +210,23 @@ static struct archive* open_archive(const char* path, const char* pw) {
     return a;
 }
 
-static int run_extract(struct archive* a, extract_req_t* req, int* extracted, int* canceled) {
+#define EXTRACT_SKIP_LOG_MAX 5
+
+static int looks_like_dump(const char* pathname) {
+    if (!pathname) return 0;
+    return contains_ci(pathname, "romfs/") || contains_ci(pathname, "romfs\\") ||
+           contains_ci(pathname, "exefs/") || contains_ci(pathname, "exefs\\") ||
+           ends_ci(pathname, ".nro") || ends_ci(pathname, ".npdm");
+}
+
+static int run_extract(struct archive* a, extract_req_t* req, int* extracted, int* canceled, int* dump_like) {
     struct archive_entry* entry = NULL;
     int rc;
     int last_err_rc = ARCHIVE_OK;
+    int skipped = 0, skip_logged = 0;
     *extracted = 0;
     *canceled = 0;
+    *dump_like = 0;
     unsigned char* buf = malloc(256 * 1024);
     if (!buf) {
         snprintf(req->err, sizeof req->err, "out of memory");
@@ -234,7 +245,15 @@ static int run_extract(struct archive* a, extract_req_t* req, int* extracted, in
         char base[300];
         safe_filename(pathname, base, sizeof base);
         if (!wanted_file(base)) {
-            slog("extract: skipping %s", pathname);
+            /* Emulator ROM dumps carry thousands of romfs/exefs files. Count
+               them and log only the first few, so one unpack cannot flood
+               service.log with 1,000+ "skipping" lines. */
+            if (!*dump_like && looks_like_dump(pathname)) *dump_like = 1;
+            skipped++;
+            if (skip_logged < EXTRACT_SKIP_LOG_MAX) {
+                slog("extract: skipping %s", pathname);
+                skip_logged++;
+            }
             archive_read_data_skip(a);
             continue;
         }
@@ -305,6 +324,9 @@ static int run_extract(struct archive* a, extract_req_t* req, int* extracted, in
         slog("extract: wrote %s (%lld bytes)", dest, written);
     }
     last_err_rc = rc;
+    if (skipped > skip_logged)
+        slog("extract: skipped %d more non-package file(s) (%d total%s)", skipped - skip_logged, skipped,
+             *dump_like ? ", looks like an emulator ROM dump" : "");
     free(buf);
     if (rc == ARCHIVE_EOF) return 0;
     if (archive_errno(a) == 0 && *extracted > 0) return 0;
@@ -441,16 +463,18 @@ int extract_archive(extract_req_t* req) {
     for (int i = 0; PASSWORDS[i]; i++) {
         struct archive* a = open_archive(req->archive_path, PASSWORDS[i]);
         if (!a) continue;
-        int extracted = 0, canceled = 0;
+        int extracted = 0, canceled = 0, dump_like = 0;
         req->err[0] = 0;
-        int r = run_extract(a, req, &extracted, &canceled);
+        int r = run_extract(a, req, &extracted, &canceled, &dump_like);
         int aerr = archive_errno(a);
         archive_read_close(a);
         archive_read_free(a);
         if (r == 0) {
             slog("extract: done with password '%s' (%d files)", PASSWORDS[i][0] ? PASSWORDS[i] : "(none)", extracted);
             if (extracted == 0) {
-                snprintf(req->err, sizeof req->err, "archive did not contain .nsp/.xci/.nsz/.nup files");
+                snprintf(req->err, sizeof req->err, "%s",
+                         dump_like ? "archive is an emulator ROM dump (romfs/exefs), not an installable .nsp/.xci/.nsz/.nup"
+                                   : "archive did not contain .nsp/.xci/.nsz/.nup files");
                 return -1;
             }
             unlink(req->archive_path);

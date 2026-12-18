@@ -37,7 +37,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.17"
+#define SVC_VERSION "2.9.18"
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -78,6 +78,10 @@ enum { SRC_ROMSLAB = 0, SRC_DLARCHIVE = 1, SRC_NSWITCHROMS = 2, SRC_ROMSNS = 3, 
 /* ------------------------------------------------------------------ util */
 
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Keep service.log bounded: one previous generation + a 2 MiB live file. The
+   diagnostic report only ships the tail, and a dump-archive unpack used to
+   grow this file to tens/hundreds of MB. */
+#define LOG_ROTATE_BYTES (2LL * 1024 * 1024)
 
 long long now_ms(void) {
     struct timespec ts;
@@ -92,6 +96,12 @@ void slog(const char* fmt, ...) {
     vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
     pthread_mutex_lock(&g_log_lock);
+    {
+        struct stat lst;
+        if (stat(LOG_FILE, &lst) == 0 && (long long)lst.st_size >= LOG_ROTATE_BYTES) {
+            rename(LOG_FILE, LOG_FILE ".1");
+        }
+    }
     FILE* f = fopen(LOG_FILE, "a");
     if (f) {
         time_t t = time(NULL);
@@ -3015,6 +3025,54 @@ static void detail_fail_clear(int gid) {
     pthread_mutex_unlock(&g_detail_fail_lock);
 }
 
+/* Short per-game throttle for on-demand /api/game requests (vc == NULL).
+   v2.9.16 reports showed a client retrying a failing post hit the same six
+   game pages ~4.5 times a second (2,200 failed fetches in 8 minutes). A
+   failed on-demand fetch is now answered from memory for 3 s; a manual
+   Retry after that still reaches the source. */
+#define OD_THROTTLE_MAX 128
+static struct { int gid; long long until; int status; } g_od_throttle[OD_THROTTLE_MAX];
+static int g_od_throttle_n = 0;
+static pthread_mutex_t g_od_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int od_throttled(int gid, int* status_out) {
+    int hit = 0;
+    long long now = now_ms();
+    pthread_mutex_lock(&g_od_lock);
+    for (int i = 0; i < g_od_throttle_n; i++) {
+        if (g_od_throttle[i].gid == gid) {
+            if (g_od_throttle[i].until > now) {
+                hit = 1;
+                if (status_out) *status_out = g_od_throttle[i].status;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_od_lock);
+    return hit;
+}
+
+static void od_note_fail(int gid, int status) {
+    long long until = now_ms() + 3000;
+    pthread_mutex_lock(&g_od_lock);
+    int slot = -1;
+    for (int i = 0; i < g_od_throttle_n; i++)
+        if (g_od_throttle[i].gid == gid) { slot = i; break; }
+    if (slot < 0) {
+        if (g_od_throttle_n < OD_THROTTLE_MAX) {
+            slot = g_od_throttle_n++;
+        } else {
+            slot = 0;
+            for (int i = 1; i < g_od_throttle_n; i++)
+                if (g_od_throttle[i].until < g_od_throttle[slot].until) slot = i;
+        }
+        g_od_throttle[slot].gid = gid;
+    }
+    g_od_throttle[slot].until = until;
+    g_od_throttle[slot].status = status;
+    pthread_mutex_unlock(&g_od_lock);
+}
+
 /* Cap on verifier workers fetching romslab post pages at the same time: 4
    parallel page fetches during/after a crawl overloaded the console's TLS
    stack and everything timed out. On-demand detail opens are not capped. */
@@ -3120,6 +3178,13 @@ static char* build_game_detail_ex(int gid, int refresh, int* status_out, vcurl_t
         }
     }
     cJSON* opts = NULL;
+    if (!vc) {
+        int ostatus = 0;
+        if (od_throttled(gid, &ostatus)) {
+            *status_out = ostatus;
+            return NULL;
+        }
+    }
     /* Background verifier gets the longer 25s transfer budget; an on-demand
        /api/game request from the app must answer before the app's client
        timeout, otherwise the detail page sits on "Loading..." for 25s.
@@ -3134,9 +3199,11 @@ static char* build_game_detail_ex(int gid, int refresh, int* status_out, vcurl_t
         size_t hlen = 0;
         long hstatus = 0;
         if (vcurl_get(vc, post_url, &html, &hlen, &hstatus, fetch_timeout) != 0 || hstatus != 200 || !html) {
-            slog("detail: post fetch failed for %d (%ld)", gid, hstatus);
+            int transient = (hstatus != 404 && hstatus != 410);
+            int cooling = transient && detail_fail_until(gid) > now_ms();
+            if (transient) detail_fail_note(gid);
+            if (!cooling) slog("detail: post fetch failed for %d (%ld)", gid, hstatus);
             free(html);
-            if (hstatus != 404 && hstatus != 410) detail_fail_note(gid);
             if (!refresh) {
                 char* stale = read_detail_cache_ver(cache_path, 1);
                 if (stale) {
@@ -3146,6 +3213,7 @@ static char* build_game_detail_ex(int gid, int refresh, int* status_out, vcurl_t
                 }
             }
             *status_out = (hstatus == 404 || hstatus == 410) ? (int)hstatus : 502;
+            if (!vc) od_note_fail(gid, *status_out);
             return NULL;
         }
         opts = parse_post_options(html);
@@ -3160,9 +3228,11 @@ static char* build_game_detail_ex(int gid, int refresh, int* status_out, vcurl_t
         size_t blen = 0;
         long bst = 0;
         if (vcurl_get(vc, api_url, &body, &blen, &bst, fetch_timeout) != 0 || bst != 200 || !body) {
-            slog("detail: %s api fetch failed for %d (%ld)", src_label(src), gid, bst);
+            int transient = (bst != 404 && bst != 410);
+            int cooling = transient && detail_fail_until(gid) > now_ms();
+            if (transient) detail_fail_note(gid);
+            if (!cooling) slog("detail: %s api fetch failed for %d (%ld)", src_label(src), gid, bst);
             free(body);
-            if (bst != 404 && bst != 410) detail_fail_note(gid);
             if (!refresh) {
                 char* stale = read_detail_cache_ver(cache_path, 1);
                 if (stale) {
@@ -3172,6 +3242,7 @@ static char* build_game_detail_ex(int gid, int refresh, int* status_out, vcurl_t
                 }
             }
             *status_out = (bst == 404 || bst == 410) ? (int)bst : 502;
+            if (!vc) od_note_fail(gid, *status_out);
             return NULL;
         }
         cJSON* pj = cJSON_ParseWithLength(body, blen);
@@ -3266,7 +3337,7 @@ static void verify_batch_release(int* gids, int n) {
 static void verify_src_backoff(int src) {
     int f = __atomic_add_fetch(&g_src_fails[src], 1, __ATOMIC_RELAXED);
     if (f > 6) f = 6;
-    long long wait = 2000LL << (f - 1 > 4 ? 4 : f - 1); /* 2s .. 32s */
+    long long wait = 2000LL << (f - 1 > 5 ? 5 : f - 1); /* 2s .. 64s */
     __atomic_store_n(&g_src_next_try[src], now_ms() + wait, __ATOMIC_RELAXED);
 }
 
@@ -3568,6 +3639,38 @@ static void job_fail(job_t* j, const char* err) {
     snprintf(j->message, sizeof j->message, "%s", j->cancel ? "Cancelled" : "Failed");
     pthread_mutex_unlock(&g_jobs_lock);
     slog("job %d: failed: %s", j->id, err ? err : "");
+}
+
+/* Errors that prove the link/file itself is dead, not that the network
+   hiccuped. */
+static int dead_link_error(const char* e) {
+    if (!e) return 0;
+    return strstr(e, "HTTP 404") != NULL || strstr(e, "HTTP 410") != NULL ||
+           strstr(e, "refused the download") != NULL || strstr(e, "gave no direct link") != NULL;
+}
+
+/* A game whose console-downloadable link is definitively dead, or whose
+   archive turned out to be an emulator dump / empty, is hidden from the
+   catalogue from now on (check = 2, saved to catalog.tsv) so the store only
+   lists games that can actually be installed. Installed games stay visible. */
+static void catalog_exclude_dead(int wp_id, const char* reason) {
+    if (wp_id <= 0) return;
+    if (is_installed(wp_id)) return;
+    char title[230] = "";
+    int changed = 0;
+    pthread_mutex_lock(&g_cat_lock);
+    game_t* g = find_game_locked(wp_id);
+    if (g && g->check != 2) {
+        g->check = 2;
+        snprintf(title, sizeof title, "%s", g->title);
+        changed = 1;
+        save_catalog_locked();
+    }
+    pthread_mutex_unlock(&g_cat_lock);
+    if (changed) {
+        g_verify_dirty = 0;
+        slog("catalogue: excluded %d (%s) - %s", wp_id, title, reason ? reason : "not downloadable");
+    }
 }
 
 /* Cancel + watchdog callback for console-side link resolution transfers. */
@@ -5064,6 +5167,7 @@ static void* job_thread_main(void* arg) {
                                   &rsize, rerr, sizeof rerr);
         if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
         if (rr != 0 || !direct_url[0]) {
+            if (dead_link_error(rerr)) catalog_exclude_dead(j->wp_id, rerr);
             job_fail(j, rerr[0] ? rerr : "could not resolve the share.zip link");
             return NULL;
         }
@@ -5087,6 +5191,7 @@ static void* job_thread_main(void* arg) {
         int rr = resolve_filekeeper(j->option_url, &j->cancel, direct_url, sizeof direct_url, rerr, sizeof rerr);
         if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
         if (rr != 0 || !direct_url[0]) {
+            if (dead_link_error(rerr)) catalog_exclude_dead(j->wp_id, rerr);
             job_fail(j, rerr[0] ? rerr : "could not resolve the FileKeeper link");
             return NULL;
         }
@@ -5110,6 +5215,7 @@ static void* job_thread_main(void* arg) {
         int rr = resolve_pixeldrain(j->option_url, &j->cancel, direct_url, sizeof direct_url, rerr, sizeof rerr);
         if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
         if (rr != 0 || !direct_url[0]) {
+            if (dead_link_error(rerr)) catalog_exclude_dead(j->wp_id, rerr);
             job_fail(j, rerr[0] ? rerr : "could not resolve the Pixeldrain link");
             return NULL;
         }
@@ -5133,6 +5239,7 @@ static void* job_thread_main(void* arg) {
         int rr = resolve_dlarchive(j->option_url, &j->cancel, direct_url, sizeof direct_url, rerr, sizeof rerr);
         if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
         if (rr != 0 || !direct_url[0]) {
+            if (dead_link_error(rerr)) catalog_exclude_dead(j->wp_id, rerr);
             job_fail(j, rerr[0] ? rerr : "could not resolve the dlarchive link");
             return NULL;
         }
@@ -5263,7 +5370,11 @@ static void* job_thread_main(void* arg) {
             free(before_roms);
             free(before_upds);
             if (j->cancel) job_fail(j, "cancelled");
-            else job_fail(j, ex.err[0] ? ex.err : "extraction failed");
+            else {
+                if (!job_is_update && (strstr(ex.err, "emulator ROM dump") || strstr(ex.err, "did not contain")))
+                    catalog_exclude_dead(j->wp_id, ex.err);
+                job_fail(j, ex.err[0] ? ex.err : "extraction failed");
+            }
             return NULL;
         }
         slog("job %d: unpacked %s -> %s + %s", job_id, saved, EGL_ROMS, EGL_UPD);
@@ -6713,6 +6824,7 @@ static void diag_upload_now(const char* reason_in) {
     diag_append_tail(out, "App log (previous)", EGL_ROOT "/switchstore.log.old", 20000);
     diag_append_tail(out, "App log (sandbox fallback)", "/download0/switchstore/app.log", 20000);
     diag_append_tail(out, "Service log", LOG_FILE, 120000);
+    diag_append_tail(out, "Service log (previous)", LOG_FILE ".1", 40000);
     diag_append_tail(out, "Updater log", UPDATE_DIR "/updater.log", 12000);
     fclose(out);
 
@@ -7517,6 +7629,10 @@ int switchd_main(void) {
     if (listen(srv, 32) != 0) { slog("listen failed: %d", errno); close(srv); return 1; }
     slog("listening on 127.0.0.1:%d", SVC_PORT);
 
+    /* Mark crawling before the verifier threads start: they wait on this
+       flag, and without it they could slip past while the crawl thread has
+       not been scheduled yet and verify during the crawl. */
+    g_crawling = 1;
     pthread_t crawler;
     if (pthread_create(&crawler, NULL, crawl_thread, NULL) != 0) slog("crawl thread failed");
     else pthread_detach(crawler);

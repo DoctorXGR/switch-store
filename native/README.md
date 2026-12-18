@@ -17,6 +17,27 @@ console and unpacks it into EglantinePS5's folders.
  /data/eglantineps5/roms | updates  ◄─────────  /data/switchstore/{catalog.tsv,covers,...}
 ```
 
+## v2.9.18 changes
+
+- **Extract skip-log cap (`extract.c`).** `run_extract()` logs only the first 5 skipped
+  (non-package) paths, then one summary:
+  `extract: skipped N more non-package file(s) (M total[, looks like an emulator ROM dump])`.
+  An archive that yields no `.nsp/.xci/.nsz/.nup` but contains `romfs/` or `exefs/`
+  entries now returns
+  `archive is an emulator ROM dump (romfs/exefs), not an installable .nsp/.xci/.nsz/.nup`.
+- **`service.log` rotation (`slog()`).** Before appending, if `service.log` is
+  >= 2 MiB it is renamed to `service.log.1` (one previous generation) and a new
+  file starts. Diagnostic reports include a 40 KB tail of `service.log.1` after
+  the live tail.
+- **Detail-fetch retry storm hardening.** Failure log lines are emitted once per
+  cooldown window; on-demand `/api/game` requests are throttled 3 s per game
+  after a failure (`od_throttled` / `od_note_fail`); the verifier wait-for-crawl
+  flag is set before the crawl thread starts; per-source backoff caps at 64 s.
+- **Dead games leave the catalogue.** A definitively dead link (404/410) or an
+  archive that turns out to be an emulator dump / empty excludes the game
+  (`check = 2`, saved in `catalog.tsv`); installed games stay visible.
+- Version 2.9.18 (`contentVersion` `02.009.018`).
+
 ## v2.9.16 changes
 
 - **share.zip link resolution (`sharezip.c` + `resolve_sharezip()`).**

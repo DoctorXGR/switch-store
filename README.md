@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.9.16-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.9.18-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99422-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-see%20LICENSE-lightgrey?style=flat-square)](LICENSE)
@@ -51,6 +51,13 @@ pages and files you ask it to, on your own network.
 
 ## Native PS5 app (`native/`)
 
+> **v2.9.18 - log hygiene and detail-fetch hardening (service.log rotates, extract skip logs capped, retry storm capped).**
+> - **`extract: skipping` flood fixed:** only the first 5 skipped paths are logged, then one summary line (`extract: skipped N more non-package file(s) (M total)`); emulator dumps (romfs/exefs) get a clear "archive is an emulator ROM dump" error instead of the generic "did not contain" one.
+> - **`service.log` rotation:** `slog()` rotates the file to `service.log.1` at 2 MiB (one generation kept); diagnostic reports also ship the last 40 KB of the previous log.
+> - **Detail-fetch retry storm fixed:** `detail: post fetch failed` is logged once per cooldown window, on-demand `/api/game` requests are throttled 3 s per game after a failure, and verifier threads can no longer slip past the crawl wait before the crawl thread starts. Per-source backoff caps at 64 s.
+> - **Dead games are removed:** a game whose download link proves dead (404/410) or whose archive turns out to be an emulator dump / empty is excluded from the catalogue from then on; the PC storefront catalogue was similarly verified against live links and refilled with fresh romslab posts.
+> - Version 2.9.18 (`contentVersion` `02.009.018`).
+>
 > **v2.9.17 - the storefront is now Action Man (new name, new icon, new accent colour).**
 > - **New name:** "Switch Store" is now **Action Man** everywhere the app shows a name - the PS5 home-screen tile (`sce_sys/param.json` `titleName`), the native app top bar and window title, the web storefront title/header, the launch script (now `ActionMan.bat`) and the docs.
 > - **New icon:** Action Man from the 1995 cartoon replaces the Switch-logo icon on the PS5 tile (`sce_sys/icon0.png`), the web header/favicon and `docs/icon.png`.
