@@ -36,7 +36,7 @@
 #include "audio.h"
 #include "brand_am.h"
 
-#define APP_VERSION "2.9.18"
+#define APP_VERSION "2.9.19"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is
@@ -1932,7 +1932,11 @@ static void consume_job(job_t* j) {
             if (!app.cats_loaded) request_categories();
         } else {
             app.status_fails++;
-            if (app.online || app.status_fails <= 2) logmsg("status failed (%d): %s", app.status_fails, j->err);
+            /* The first polls at app boot land before switchd has bound its
+               port; that is not a failure, so do not log it as "status failed"
+               (v2.9.18 reports carried ~500 of those per batch as noise). */
+            if (app.online) logmsg("service lost (%d): %s", app.status_fails, j->err);
+            else if (app.status_fails <= 2) logmsg("waiting for the console service (%d): %s", app.status_fails, j->err);
             app.online = 0;
             snprintf(app.conn_err, sizeof app.conn_err, "%s", j->err);
         }
